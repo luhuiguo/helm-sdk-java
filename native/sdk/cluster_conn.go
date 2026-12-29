@@ -61,10 +61,18 @@ var (
 	errClusterExecBlocked = errors.New("kubeconfig exec credential plugins are disabled for safety")
 	errClusterReadOnly    = errors.New("non-dry-run write blocked in read-only session")
 	errSQLStorageError    = errors.New("sql storage driver initialization failed")
+	errSQLDriverCacheFull = errors.New("sql storage driver cache capacity reached")
 	bearerTokenPattern    = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 	sqlDriverCacheMu      sync.Mutex
 	sqlDriverCache        = map[string]*driver.SQL{}
+	sqlDriverPending      = map[string]*sqlDriverCall{}
 )
+
+type sqlDriverCall struct {
+	done chan struct{}
+	drv  *driver.SQL
+	err  error
+}
 
 type impersonationInput struct {
 	UserName string              `json:"userName"`
@@ -115,6 +123,7 @@ type clusterSession struct {
 	storageDriver       string
 	sqlConnectionString string
 	readOnly            bool
+	ssaFieldManager     string
 	restConfig          *rest.Config
 	transport           *http.Transport
 	mutationAttempted   atomic.Bool
@@ -660,6 +669,14 @@ func (rt *auditedClusterRoundTripper) RoundTrip(req *http.Request) (*http.Respon
 		return nil, err
 	}
 	cloned := req.Clone(rt.session.ctx)
+	if rt.session.ssaFieldManager != "" && cloned.Method == http.MethodPatch &&
+		strings.Contains(cloned.Header.Get("Content-Type"), "apply-patch") {
+		q := cloned.URL.Query()
+		q.Set("fieldManager", rt.session.ssaFieldManager)
+		u := *cloned.URL
+		u.RawQuery = q.Encode()
+		cloned.URL = &u
+	}
 	if isMutatingHTTPMethod(cloned.Method) && !isDryRunRequest(cloned.URL) {
 		if rt.session.readOnly {
 			return nil, errClusterReadOnly
@@ -927,25 +944,36 @@ func getOrOpenSQLDriver(connStr, namespace string) (*driver.SQL, error) {
 		sqlDriverCacheMu.Unlock()
 		return existing, nil
 	}
+	if pending, ok := sqlDriverPending[cacheKey]; ok {
+		sqlDriverCacheMu.Unlock()
+		<-pending.done
+		return pending.drv, pending.err
+	}
+	if len(sqlDriverCache)+len(sqlDriverPending) >= maxSQLDriverCacheSize {
+		sqlDriverCacheMu.Unlock()
+		return nil, errSQLDriverCacheFull
+	}
+	call := &sqlDriverCall{done: make(chan struct{})}
+	sqlDriverPending[cacheKey] = call
 	sqlDriverCacheMu.Unlock()
 
 	drv, err := driver.NewSQL(connStr, namespace)
 	if err != nil {
 		// Never leak raw connection string or credentials from pq errors!
-		return nil, errSQLStorageError
+		call.err = errSQLStorageError
+	} else {
+		drv.SetLogger(slog.NewTextHandler(io.Discard, nil))
+		call.drv = drv
 	}
-	drv.SetLogger(slog.NewTextHandler(io.Discard, nil))
 
 	sqlDriverCacheMu.Lock()
-	if existing, ok := sqlDriverCache[cacheKey]; ok {
-		sqlDriverCacheMu.Unlock()
-		return existing, nil
+	delete(sqlDriverPending, cacheKey)
+	if call.err == nil {
+		sqlDriverCache[cacheKey] = call.drv
 	}
-	if len(sqlDriverCache) < maxSQLDriverCacheSize {
-		sqlDriverCache[cacheKey] = drv
-	}
+	close(call.done)
 	sqlDriverCacheMu.Unlock()
-	return drv, nil
+	return call.drv, call.err
 }
 
 func (s *clusterSession) actionConfig(namespace string) (*action.Configuration, error) {
@@ -1004,6 +1032,9 @@ func classifyClusterError(s *clusterSession, err error, isMutation bool) envelop
 	case errors.Is(err, errSQLStorageError):
 		code = "CLUSTER_UNREACHABLE"
 		msg = "Could not connect to or initialize the Helm SQL storage backend."
+	case errors.Is(err, errSQLDriverCacheFull):
+		code = "INPUT_LIMIT"
+		msg = "SQL storage driver cache capacity reached."
 	case errors.Is(err, context.Canceled):
 		code = "CANCELLED"
 		msg = "Cluster operation was cancelled."

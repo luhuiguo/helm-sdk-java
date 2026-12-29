@@ -833,17 +833,19 @@ func TestCooperativeCancelViaCallID(t *testing.T) {
 		done <- out
 	}()
 
-	// Wait briefly for Dispatch to register callId, then cancel it!
-	cancelled := false
+	// Wait briefly for Dispatch to register callId (or finish early via pending cancel), then verify CANCELLED!
 	for range 50 {
 		if Cancel(424242) {
-			cancelled = true
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !cancelled {
-		t.Fatal("Cancel(424242) did not find active call")
+		select {
+		case out := <-done:
+			if out["ok"] != false || out["error"].(map[string]any)["code"] != "CANCELLED" {
+				t.Fatalf("expected CANCELLED error, got: %v", out)
+			}
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	select {
 	case out := <-done:

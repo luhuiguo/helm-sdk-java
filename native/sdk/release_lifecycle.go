@@ -16,7 +16,10 @@ import (
 	chartutil "helm.sh/helm/v4/pkg/chart/common/util"
 	v2util "helm.sh/helm/v4/pkg/chart/v2/util"
 	"helm.sh/helm/v4/pkg/kube"
+	"helm.sh/helm/v4/pkg/postrenderer"
 	v1release "helm.sh/helm/v4/pkg/release/v1"
+	"helm.sh/helm/v4/pkg/storage/driver"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -232,9 +235,16 @@ func handleInstall(ctx context.Context, raw json.RawMessage) envelope {
 		pre := action.NewInstall(preCfg)
 		pre.Namespace = req.Release.Namespace
 		pre.ReleaseName = releaseName
-		pre.DryRunStrategy = action.DryRunClient
-		pre.DisableHooks = req.DisableHooks || req.Guardrails.DisallowHooks
-		pre.SkipCRDs = req.SkipCRDs || req.Guardrails.DisallowCRDs
+		// Match live cluster capabilities seen by the real install (unless explicitly CLIENT dry-run).
+		if dryRunStrat == action.DryRunClient {
+			pre.DryRunStrategy = action.DryRunClient
+		} else {
+			pre.DryRunStrategy = action.DryRunServer
+		}
+		// Do not silently suppress hooks or CRDs during preflight, otherwise disallowHooks /
+		// testHookPolicy=REJECT / disallowCrds fail to detect them before real execution.
+		pre.DisableHooks = req.DisableHooks
+		pre.SkipCRDs = req.SkipCRDs
 		pre.SkipSchemaValidation = req.SkipSchemaValidation
 		pre.EnableDNS = req.EnableDNS
 		pre.SubNotes = req.SubNotes
@@ -245,7 +255,11 @@ func handleInstall(ctx context.Context, raw json.RawMessage) envelope {
 		pre.DisableOpenAPIValidation = true
 		preRes, perr := pre.RunWithContext(session.ctx, captured.Chart, vals)
 		if perr != nil {
-			return failMutation("POLICY_VIOLATION", "Guardrail preflight render failed: "+sanitizeForDiagnostic(perr.Error(), "", 256), false, 0, "", nil)
+			var statusErr *apierrors.StatusError
+			if errors.As(perr, &statusErr) || errors.Is(perr, context.Canceled) || errors.Is(perr, context.DeadlineExceeded) {
+				return classifyClusterError(session, perr, true)
+			}
+			return failMutation("POLICY_VIOLATION", "Guardrail preflight render failed.", false, 0, "", extractTemplateErrorLocation(perr))
 		}
 		if v1Pre, ok := preRes.(*v1release.Release); ok {
 			hasCRDs := len(captured.Chart.CRDObjects()) > 0
@@ -286,11 +300,53 @@ func handleInstall(ctx context.Context, raw json.RawMessage) envelope {
 	if req.Guardrails != nil && req.Guardrails.TestHookPolicy == "STORE_ONLY_TEST_HOOKS" {
 		act.DisableHooks = true
 	}
+	if req.Guardrails != nil {
+		// Enforce guardrails during render (before CreateNamespace / replaceRelease)
+		// AND inside guardedStorageDriver.Create (before release persistence).
+		var innerPR postrenderer.PostRenderer
+		var declPR *declarativePostRenderer
+		skipHooks := false
+		strat := action.PostRenderStrategyCombined
+		if pr != nil {
+			if prStrat == action.PostRenderStrategyNoHooks {
+				// Route the full document stream through guardrailPostRenderer so hooks are
+				// validated BEFORE CreateNamespace / replaceRelease, while declarative
+				// transformations still skip hooks (matching NO_HOOKS semantics).
+				declPR = pr
+				skipHooks = true
+				strat = action.PostRenderStrategyCombined
+			} else {
+				innerPR = pr
+				strat = prStrat
+			}
+		}
+		act.PostRenderer = &guardrailPostRenderer{
+			inner:       innerPR,
+			declarative: declPR,
+			skipHooks:   skipHooks,
+			namespace:   req.Release.Namespace,
+			hasCRDs:     len(captured.Chart.CRDObjects()) > 0,
+			guardrails:  req.Guardrails,
+		}
+		act.PostRenderStrategy = strat
+		cfg.Releases.Driver = &guardedStorageDriver{
+			inner:       cfg.Releases.Driver,
+			namespace:   req.Release.Namespace,
+			releaseName: releaseName,
+			hasCRDs:     len(captured.Chart.CRDObjects()) > 0,
+			guardrails:  req.Guardrails,
+			hasPrior:    false,
+		}
+	}
 
 	// Drain official Helm Install worker cleanly with WithoutCancel while the
 	// underlying audited transport enforces session.ctx (deadline + helm_sdk_cancel).
 	res, err := act.RunWithContext(context.WithoutCancel(session.ctx), captured.Chart, vals)
 	if err != nil {
+		var gae *guardrailAbortError
+		if errors.As(err, &gae) {
+			return failMutation(gae.code, gae.message, session.mutationAttempted.Load(), 0, "", gae.details)
+		}
 		return classifyClusterError(session, err, true)
 	}
 	v1Rel, ok := res.(*v1release.Release)
@@ -375,6 +431,10 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 	if err := strictDecode(raw, &req); err != nil {
 		return failMutation("INVALID_REQUEST", "Invalid upgrade request.", false, 0, "", nil)
 	}
+	return executeUpgrade(ctx, req, "", nil)
+}
+
+func executeUpgrade(ctx context.Context, req upgradeRequest, ssaFieldManager string, approved *approvedPlanBinding) envelope {
 	if err := validateReleaseRef(req.Release); err != nil {
 		return failMutation("INVALID_REQUEST", err.Error(), false, 0, "", nil)
 	}
@@ -410,6 +470,7 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 	if err != nil {
 		return classifyClusterError(nil, err, true)
 	}
+	session.ssaFieldManager = ssaFieldManager
 	defer session.close()
 
 	clusterVer, err := session.probeVersion()
@@ -432,7 +493,7 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 		if v1Cur, ok := cur.(*v1release.Release); ok {
 			prior = v1Cur
 		}
-	} else if req.InstallIfMissing {
+	} else if req.InstallIfMissing && errors.Is(gerr, driver.ErrReleaseNotFound) {
 		// Delegate cleanly to official Install when explicitly requested via installIfMissing.
 		installPayload := installRequest{
 			Connection:               req.Connection,
@@ -483,6 +544,7 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 	}
 
 	// Optional Guardrail checks before any cluster mutation.
+	var priorDocs []parsedManifestResource
 	if req.Guardrails != nil {
 		if req.Guardrails.ExpectedLatestRevision > 0 && prior.Version != req.Guardrails.ExpectedLatestRevision {
 			return failMutation("REVISION_CONFLICT", fmt.Sprintf("Expected latest revision %d, found %d.", req.Guardrails.ExpectedLatestRevision, prior.Version), false, 0, "", nil)
@@ -490,8 +552,12 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 		if req.Guardrails.ExpectedManifestSHA256 != "" && sha256Hex([]byte(prior.Manifest)) != req.Guardrails.ExpectedManifestSHA256 {
 			return failMutation("POLICY_VIOLATION", "Stored release manifest digest did not match expectedManifestSha256.", false, 0, "", nil)
 		}
-		priorDocs, err := parseManifestDocuments(prior.Manifest, req.Release.Namespace)
-		if err != nil {
+		if req.Guardrails.RequireHelmOwnership && req.TakeOwnership {
+			return failMutation("POLICY_VIOLATION", "Cannot combine requireHelmOwnership with takeOwnership.", false, 0, "", nil)
+		}
+		var perrParse error
+		priorDocs, perrParse = parseManifestDocuments(prior.Manifest, req.Release.Namespace)
+		if perrParse != nil {
 			return failMutation("POLICY_VIOLATION", "Could not parse existing release manifest.", false, 0, "", nil)
 		}
 		preCfg, perr := session.actionConfig(req.Release.Namespace)
@@ -500,8 +566,15 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 		}
 		pre := action.NewUpgrade(preCfg)
 		pre.Namespace = req.Release.Namespace
-		pre.DryRunStrategy = action.DryRunServer
+		if dryRunStrat == action.DryRunClient {
+			pre.DryRunStrategy = action.DryRunClient
+		} else {
+			pre.DryRunStrategy = action.DryRunServer
+		}
 		pre.DisableOpenAPIValidation = true
+		pre.DisableHooks = req.DisableHooks
+		pre.SkipCRDs = req.SkipCRDs
+		pre.SkipSchemaValidation = req.SkipSchemaValidation
 		pre.SubNotes = req.SubNotes
 		pre.EnableDNS = req.EnableDNS
 		if pr != nil {
@@ -511,7 +584,11 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 		applyValuesPolicy(pre, req.ValuesPolicy)
 		preRes, perr := pre.RunWithContext(session.ctx, req.Release.Name, captured.Chart, vals)
 		if perr != nil {
-			return failMutation("POLICY_VIOLATION", "Guardrail upgrade preflight failed: "+sanitizeForDiagnostic(perr.Error(), "", 256), false, 0, "", nil)
+			var statusErr *apierrors.StatusError
+			if errors.As(perr, &statusErr) || errors.Is(perr, context.Canceled) || errors.Is(perr, context.DeadlineExceeded) {
+				return classifyClusterError(session, perr, true)
+			}
+			return failMutation("POLICY_VIOLATION", "Guardrail upgrade preflight failed.", false, 0, "", extractTemplateErrorLocation(perr))
 		}
 		if v1Pre, ok := preRes.(*v1release.Release); ok {
 			nextDocs, gerr := checkGuardrailManifest(req.Guardrails, v1Pre.Manifest, req.Release.Namespace, len(v1Pre.Hooks) > 0, len(captured.Chart.CRDObjects()) > 0)
@@ -521,6 +598,23 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 			if req.Guardrails.RequireSameResourceSet {
 				if err := checkSameResourceSet(priorDocs, nextDocs); err != nil {
 					return failMutation("POLICY_VIOLATION", err.Error(), false, 0, "", nil)
+				}
+			}
+			if req.Guardrails.RequireHelmOwnership {
+				dyn, dynErr := session.dynamicClient()
+				if dynErr != nil {
+					return classifyClusterError(session, dynErr, true)
+				}
+				mapper, mapErr := preCfg.RESTClientGetter.ToRESTMapper()
+				if mapErr != nil {
+					return classifyClusterError(session, mapErr, true)
+				}
+				if oerr := checkHelmOwnershipOnObjects(session.ctx, dyn, mapper, nextDocs, req.Release.Name, req.Release.Namespace); oerr != nil {
+					var pve *policyViolationError
+					if errors.As(oerr, &pve) {
+						return failMutation("POLICY_VIOLATION", pve.Error(), false, 0, "", nil)
+					}
+					return classifyClusterError(session, oerr, true)
 				}
 			}
 		}
@@ -541,7 +635,7 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 	act.DisableOpenAPIValidation = req.DisableOpenAPIValidation
 	act.CleanupOnFail = req.CleanupOnFail
 	act.RollbackOnFailure = req.RollbackOnFailure
-	if req.MaxHistory > 0 {
+	if req.MaxHistory > 0 && req.Guardrails == nil && approved == nil {
 		act.MaxHistory = req.MaxHistory
 	}
 	act.WaitStrategy = waitStrat
@@ -557,9 +651,42 @@ func handleUpgrade(ctx context.Context, raw json.RawMessage) envelope {
 	if req.Guardrails != nil && req.Guardrails.TestHookPolicy == "STORE_ONLY_TEST_HOOKS" {
 		act.DisableHooks = true
 	}
+	if req.Guardrails != nil || approved != nil {
+		// Leave act.MaxHistory=0 so Helm's Storage.Create does not DELETE old
+		// revisions before guardedStorageDriver.Create finishes validation.
+		guardDrv := &guardedStorageDriver{
+			inner:       cfg.Releases.Driver,
+			namespace:   req.Release.Namespace,
+			releaseName: req.Release.Name,
+			hasCRDs:     len(captured.Chart.CRDObjects()) > 0,
+			guardrails:  req.Guardrails,
+			hasPrior:    true,
+			priorDocs:   priorDocs,
+			approved:    approved,
+			maxHistory:  req.MaxHistory,
+		}
+		if req.Guardrails != nil && req.Guardrails.RequireHelmOwnership {
+			guardDrv.checkOwner = func(nextDocs []parsedManifestResource) error {
+				dyn, dynErr := session.dynamicClient()
+				if dynErr != nil {
+					return dynErr
+				}
+				mapper, mapErr := cfg.RESTClientGetter.ToRESTMapper()
+				if mapErr != nil {
+					return mapErr
+				}
+				return checkHelmOwnershipOnObjects(session.ctx, dyn, mapper, nextDocs, req.Release.Name, req.Release.Namespace)
+			}
+		}
+		cfg.Releases.Driver = guardDrv
+	}
 
 	res, err := act.RunWithContext(context.WithoutCancel(session.ctx), req.Release.Name, captured.Chart, vals)
 	if err != nil {
+		var gae *guardrailAbortError
+		if errors.As(err, &gae) {
+			return failMutation(gae.code, gae.message, session.mutationAttempted.Load(), 0, "", gae.details)
+		}
 		return classifyClusterError(session, err, true)
 	}
 	v1Rel, ok := res.(*v1release.Release)
@@ -1421,16 +1548,21 @@ type ssaPreviewRequest struct {
 }
 
 func handlePreviewServerSideUpgrade(ctx context.Context, raw json.RawMessage) envelope {
+	env, _ := previewServerSideUpgradeInternal(ctx, raw)
+	return env
+}
+
+func previewServerSideUpgradeInternal(ctx context.Context, raw json.RawMessage) (envelope, string) {
 	var req ssaPreviewRequest
 	if err := strictDecode(raw, &req); err != nil {
-		return fail("INVALID_REQUEST", "Invalid previewServerSideUpgrade request.")
+		return fail("INVALID_REQUEST", "Invalid previewServerSideUpgrade request."), ""
 	}
 	if err := validateReleaseRef(req.Release); err != nil {
-		return fail("INVALID_REQUEST", err.Error())
+		return fail("INVALID_REQUEST", err.Error()), ""
 	}
 	pr, prStrat, err := newDeclarativePostRenderer(req.PostRenderer)
 	if err != nil {
-		return failDetails("INVALID_REQUEST", err.Error(), map[string]string{"field": "postRenderer"})
+		return failDetails("INVALID_REQUEST", err.Error(), map[string]string{"field": "postRenderer"}), ""
 	}
 	fieldMgr := req.FieldManager
 	if fieldMgr == "" {
@@ -1438,28 +1570,28 @@ func handlePreviewServerSideUpgrade(ctx context.Context, raw json.RawMessage) en
 	}
 	captured, err := loadHelmChart(ctx, req.Chart)
 	if err != nil {
-		return chartErrorEnvelope(err)
+		return chartErrorEnvelope(err), ""
 	}
 	vals, err := resolveValues(req.Values)
 	if err != nil {
-		return chartErrorEnvelope(err)
+		return chartErrorEnvelope(err), ""
 	}
 	session, err := openClusterSession(ctx, req.Connection, true)
 	if err != nil {
-		return classifyClusterError(nil, err, false)
+		return classifyClusterError(nil, err, false), ""
 	}
 	defer session.close()
 
 	if _, err := session.probeVersion(); err != nil {
-		return classifyClusterError(session, err, false)
+		return classifyClusterError(session, err, false), ""
 	}
 	cfg, err := session.actionConfig(req.Release.Namespace)
 	if err != nil {
-		return classifyClusterError(session, err, false)
+		return classifyClusterError(session, err, false), ""
 	}
 	curObj, err := action.NewGet(cfg).Run(req.Release.Name)
 	if err != nil {
-		return classifyClusterError(session, err, false)
+		return classifyClusterError(session, err, false), ""
 	}
 	prior := curObj.(*v1release.Release)
 	act := action.NewUpgrade(cfg)
@@ -1474,31 +1606,54 @@ func handlePreviewServerSideUpgrade(ctx context.Context, raw json.RawMessage) en
 	applyValuesPolicy(act, req.ValuesPolicy)
 	nextObj, err := act.RunWithContext(session.ctx, req.Release.Name, captured.Chart, vals)
 	if err != nil {
-		return classifyClusterError(session, err, false)
+		return classifyClusterError(session, err, false), ""
 	}
 	nextRel := nextObj.(*v1release.Release)
 	docs, gerr := checkGuardrailManifest(req.Guardrails, nextRel.Manifest, req.Release.Namespace, len(nextRel.Hooks) > 0, len(captured.Chart.CRDObjects()) > 0)
 	if gerr != nil {
-		return fail("POLICY_VIOLATION", gerr.Error())
+		return fail("POLICY_VIOLATION", gerr.Error()), ""
 	}
 
 	// Execute real Kubernetes SSA PATCH with dryRun=All and pin plan to UID + Generation
-	// (NOT status-volatile resourceVersion!).
+	// (NOT status-volatile resourceVersion!) or absent CREATE intent for new objects.
 	dyn, err := session.dynamicClient()
 	if err != nil {
-		return classifyClusterError(session, err, false)
+		return classifyClusterError(session, err, false), ""
 	}
 	mapper, err := cfg.RESTClientGetter.ToRESTMapper()
 	if err != nil {
-		return classifyClusterError(session, err, false)
+		return classifyClusterError(session, err, false), ""
+	}
+	if req.Guardrails != nil && req.Guardrails.RequireHelmOwnership {
+		if oerr := checkHelmOwnershipOnObjects(session.ctx, dyn, mapper, docs, req.Release.Name, req.Release.Namespace); oerr != nil {
+			var pve *policyViolationError
+			if errors.As(oerr, &pve) {
+				return fail("POLICY_VIOLATION", pve.Error()), ""
+			}
+			return classifyClusterError(session, oerr, false), ""
+		}
 	}
 	resources, pins, err := runSSADryRunPatches(session.ctx, dyn, mapper, docs, fieldMgr, req.ForceConflicts)
 	if err != nil {
-		return classifyClusterError(session, err, false)
+		return classifyClusterError(session, err, false), ""
 	}
 	prevSHA := sha256Hex([]byte(prior.Manifest))
 	nextSHA := sha256Hex([]byte(nextRel.Manifest))
-	planSHA := computeStablePlanFingerprint(req.Release.Namespace, req.Release.Name, prior.Version, prevSHA, nextSHA, fieldMgr, pins)
+	valuesSHA := computeValuesDigest(vals)
+	hooksSHA := computeHooksDigest(nextRel.Hooks)
+	planSHA := computeStablePlanFingerprint(
+		req.Release.Namespace,
+		req.Release.Name,
+		prior.Version,
+		prevSHA,
+		nextSHA,
+		captured.ArchiveSHA,
+		valuesSHA,
+		hooksSHA,
+		fieldMgr,
+		req.ForceConflicts,
+		pins,
+	)
 	clusterInfo := session.clusterInfo()
 
 	return okEnvelope(previewResultDTO{
@@ -1513,7 +1668,7 @@ func handlePreviewServerSideUpgrade(ctx context.Context, raw json.RawMessage) en
 		PlanSHA256:             planSHA,
 		Cluster:                &clusterInfo,
 		Resources:              resources,
-	})
+	}), hooksSHA
 }
 
 func runSSADryRunPatches(ctx context.Context, dyn dynamic.Interface, mapper apimeta.RESTMapper, docs []parsedManifestResource, fieldMgr string, force bool) ([]previewResourceDTO, []planPinResource, error) {
@@ -1537,6 +1692,22 @@ func runSSADryRunPatches(ctx context.Context, dyn dynamic.Interface, mapper apim
 		if err != nil {
 			return nil, nil, err
 		}
+		var exists bool
+		if mapping.Scope.Name() == "namespace" {
+			_, getErr := dyn.Resource(mapping.Resource).Namespace(doc.Namespace).Get(ctx, doc.Name, metav1.GetOptions{})
+			if getErr == nil {
+				exists = true
+			} else if !apierrors.IsNotFound(getErr) {
+				return nil, nil, getErr
+			}
+		} else {
+			_, getErr := dyn.Resource(mapping.Resource).Get(ctx, doc.Name, metav1.GetOptions{})
+			if getErr == nil {
+				exists = true
+			} else if !apierrors.IsNotFound(getErr) {
+				return nil, nil, getErr
+			}
+		}
 		var patched interface {
 			GetUID() types.UID
 			GetGeneration() int64
@@ -1553,6 +1724,25 @@ func runSSADryRunPatches(ctx context.Context, dyn dynamic.Interface, mapper apim
 				return nil, nil, err
 			}
 			patched = u
+		}
+		if !exists {
+			resources = append(resources, previewResourceDTO{
+				APIVersion:  doc.APIVersion,
+				Kind:        doc.Kind,
+				Namespace:   doc.Namespace,
+				Name:        doc.Name,
+				Action:      "CREATE",
+				ChangeCount: 1,
+			})
+			pins = append(pins, planPinResource{
+				APIVersion: doc.APIVersion,
+				Kind:       doc.Kind,
+				Namespace:  doc.Namespace,
+				Name:       doc.Name,
+				Action:     "CREATE",
+				Absent:     true,
+			})
+			continue
 		}
 		uid := string(patched.GetUID())
 		gen := patched.GetGeneration()
@@ -1571,6 +1761,7 @@ func runSSADryRunPatches(ctx context.Context, dyn dynamic.Interface, mapper apim
 			Kind:       doc.Kind,
 			Namespace:  doc.Namespace,
 			Name:       doc.Name,
+			Action:     "UPDATE",
 			UID:        uid,
 			Generation: gen,
 		})
@@ -1620,7 +1811,7 @@ func handleUpgradeServerSide(ctx context.Context, raw json.RawMessage) envelope 
 	}
 	// Re-establish the SSA admission plan before any persistent write.
 	previewRaw, _ := json.Marshal(req.Preview)
-	previewEnv := handlePreviewServerSideUpgrade(ctx, previewRaw)
+	previewEnv, previewHooksSHA := previewServerSideUpgradeInternal(ctx, previewRaw)
 	if !previewEnv.OK {
 		return failMutation(previewEnv.Error.Code, previewEnv.Error.Message, false, previewEnv.Error.HTTPStatus, previewEnv.Error.K8sReason, previewEnv.Error.Details)
 	}
@@ -1649,16 +1840,19 @@ func handleUpgradeServerSide(ctx context.Context, raw json.RawMessage) envelope 
 		PostRenderer:             req.Preview.PostRenderer,
 		Guardrails:               req.Preview.Guardrails,
 	}
-	upgRaw, _ := json.Marshal(upgPayload)
-	upgEnv := handleUpgrade(ctx, upgRaw)
-	if !upgEnv.OK {
-		return upgEnv
-	}
-	upgRes := upgEnv.Result.(upgradeResult)
 	fieldMgr := req.Preview.FieldManager
 	if fieldMgr == "" {
 		fieldMgr = "helm"
 	}
+	approved := &approvedPlanBinding{
+		manifestSHA: preview.ManifestSHA256,
+		hooksSHA:    previewHooksSHA,
+	}
+	upgEnv := executeUpgrade(ctx, upgPayload, fieldMgr, approved)
+	if !upgEnv.OK {
+		return upgEnv
+	}
+	upgRes := upgEnv.Result.(upgradeResult)
 	prev := releaseSummaryDTO{}
 	if upgRes.PreviousRelease != nil {
 		prev = *upgRes.PreviousRelease

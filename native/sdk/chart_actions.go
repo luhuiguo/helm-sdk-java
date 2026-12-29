@@ -345,7 +345,7 @@ func handleTemplate(ctx context.Context, raw json.RawMessage) envelope {
 	if pr != nil {
 		rendered, err = applyPostRendererToRenderedFiles(rendered, pr, prStrat)
 		if err != nil {
-			return fail("RENDER_ERROR", "Post-renderer failed: "+sanitizeForDiagnostic(err.Error(), "", 256))
+			return fail("RENDER_ERROR", "Post-renderer failed.")
 		}
 	}
 

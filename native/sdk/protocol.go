@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	kjson "sigs.k8s.io/json"
@@ -37,22 +38,61 @@ const (
 	InternalError   = `{"ok":false,"error":{"code":"INTERNAL_ERROR","message":"Internal Helm SDK error."}}`
 )
 
-var activeCalls sync.Map // map[uint64]context.CancelFunc
+const (
+	maxPendingCancels = 1024
+	pendingCancelTTL  = 30 * time.Second
+)
+
+var (
+	callMu         sync.Mutex
+	activeCalls    = map[uint64]context.CancelFunc{}
+	pendingCancels = map[uint64]time.Time{}
+)
+
+func prunePendingCancelsLocked(now time.Time) {
+	for id, ts := range pendingCancels {
+		if now.Sub(ts) > pendingCancelTTL {
+			delete(pendingCancels, id)
+		}
+	}
+	for len(pendingCancels) >= maxPendingCancels {
+		var oldestID uint64
+		var oldestTS time.Time
+		first := true
+		for id, ts := range pendingCancels {
+			if first || ts.Before(oldestTS) {
+				oldestID = id
+				oldestTS = ts
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(pendingCancels, oldestID)
+	}
+}
 
 // Cancel cooperates with an in-flight Dispatch call identified by callID.
+// If Cancel arrives before Dispatch registers callID, the cancellation is recorded
+// briefly so Dispatch cancels immediately upon registration (closing the race window)
+// while still returning false because no active call was found yet.
 func Cancel(callID uint64) bool {
 	if callID == 0 {
 		return false
 	}
-	v, ok := activeCalls.Load(callID)
+	callMu.Lock()
+	cancel, ok := activeCalls[callID]
 	if !ok {
+		now := time.Now()
+		prunePendingCancelsLocked(now)
+		pendingCancels[callID] = now
+		callMu.Unlock()
 		return false
 	}
-	if cancel, ok := v.(context.CancelFunc); ok {
-		cancel()
-		return true
-	}
-	return false
+	callMu.Unlock()
+	cancel()
+	return true
 }
 
 type wireEnvelope struct {
@@ -281,11 +321,28 @@ func Dispatch(data []byte) (out []byte) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	if env.CallID != 0 {
-		if _, loaded := activeCalls.LoadOrStore(env.CallID, cancel); loaded {
+		callMu.Lock()
+		if _, exists := activeCalls[env.CallID]; exists {
+			callMu.Unlock()
 			cancel()
 			return encodeEnvelope(fail("INVALID_REQUEST", "Duplicate active callId."))
 		}
-		defer activeCalls.Delete(env.CallID)
+		activeCalls[env.CallID] = cancel
+		var preCancelled bool
+		if ts, ok := pendingCancels[env.CallID]; ok {
+			delete(pendingCancels, env.CallID)
+			preCancelled = time.Since(ts) <= pendingCancelTTL
+		}
+		callMu.Unlock()
+		if preCancelled {
+			cancel()
+		}
+		defer func() {
+			callMu.Lock()
+			delete(activeCalls, env.CallID)
+			delete(pendingCancels, env.CallID)
+			callMu.Unlock()
+		}()
 	}
 	defer cancel()
 

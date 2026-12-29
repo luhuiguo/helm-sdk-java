@@ -2,6 +2,7 @@
 /native/build/
 /native/dist/
 /.idea/
+/.local-docs/
 *.iml
 /.env
 /.secrets/

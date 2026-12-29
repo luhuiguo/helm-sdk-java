@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	v2 "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/registry"
 	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 )
@@ -439,12 +441,25 @@ func (s *ociSession) resolveArtifact(ctx context.Context, req ociResolveRequest)
 	if err != nil {
 		return nil, ociErrorEnvelope(s, err, false)
 	}
-	manifestBytes, err := content.ReadAll(rc, desc)
+	if desc.Size > ociMetadataMaxBytes {
+		_ = rc.Close()
+		return nil, fail("INPUT_LIMIT", "OCI manifest exceeds 4 MiB limit.")
+	}
+	manifestBytes, err := io.ReadAll(io.LimitReader(rc, ociMetadataMaxBytes+1))
 	_ = rc.Close()
 	if err != nil {
 		return nil, ociErrorEnvelope(s, err, false)
 	}
+	if int64(len(manifestBytes)) > ociMetadataMaxBytes {
+		return nil, fail("INPUT_LIMIT", "OCI manifest exceeds 4 MiB limit.")
+	}
+	if desc.Size >= 0 && int64(len(manifestBytes)) != desc.Size {
+		return nil, ociErrorEnvelope(s, errors.New("OCI manifest size mismatch"), false)
+	}
 	manifestSHA := sha256Hex(manifestBytes)
+	if desc.Digest != "" && desc.Digest.String() != "sha256:"+manifestSHA {
+		return nil, fail("DIGEST_MISMATCH", "OCI manifest digest mismatch.")
+	}
 	if req.ExpectedManifestSHA != "" && manifestSHA != req.ExpectedManifestSHA {
 		return nil, fail("DIGEST_MISMATCH", "OCI manifest digest did not match expectedManifestSha256.")
 	}
@@ -455,14 +470,26 @@ func (s *ociSession) resolveArtifact(ctx context.Context, req ociResolveRequest)
 	if manifest.Config.MediaType != registry.ConfigMediaType {
 		return nil, fail("MANIFEST_INVALID", "OCI artifact is not a Helm chart (unexpected config mediaType).")
 	}
+	if manifest.Config.Size > ociMetadataMaxBytes {
+		return nil, fail("INPUT_LIMIT", "OCI config metadata exceeds 4 MiB limit.")
+	}
 	cfgRC, err := s.repo.Fetch(ctx, manifest.Config)
 	if err != nil {
 		return nil, ociErrorEnvelope(s, err, false)
 	}
-	cfgBytes, err := content.ReadAll(cfgRC, manifest.Config)
+	cfgBytes, err := io.ReadAll(io.LimitReader(cfgRC, ociMetadataMaxBytes+1))
 	_ = cfgRC.Close()
 	if err != nil {
 		return nil, ociErrorEnvelope(s, err, false)
+	}
+	if int64(len(cfgBytes)) > ociMetadataMaxBytes {
+		return nil, fail("INPUT_LIMIT", "OCI config metadata exceeds 4 MiB limit.")
+	}
+	if manifest.Config.Size >= 0 && int64(len(cfgBytes)) != manifest.Config.Size {
+		return nil, ociErrorEnvelope(s, errors.New("OCI config size mismatch"), false)
+	}
+	if manifest.Config.Digest != "" && manifest.Config.Digest.String() != "sha256:"+sha256Hex(cfgBytes) {
+		return nil, fail("DIGEST_MISMATCH", "OCI config digest mismatch.")
 	}
 	var meta v2.Metadata
 	if err := json.Unmarshal(cfgBytes, &meta); err != nil || meta.Name == "" || meta.Version == "" {
@@ -664,6 +691,8 @@ func handlePushOCI(ctx context.Context, raw json.RawMessage) envelope {
 	if !req.AllowTagOverwrite {
 		if _, err := s.repo.Resolve(tctx, tag); err == nil {
 			return failMutation("CONFLICT", "Target OCI tag already exists and allowTagOverwrite is false.", false, http.StatusConflict, "", map[string]string{"tag": tag})
+		} else if !errors.Is(err, errdef.ErrNotFound) {
+			return ociErrorEnvelope(s, err, true)
 		}
 	}
 
@@ -914,6 +943,8 @@ func handlePushOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 	if !req.AllowTagOverwrite {
 		if _, err := s.repo.Resolve(tctx, tag); err == nil {
 			return failMutation("CONFLICT", "Target OCI tag already exists and allowTagOverwrite is false.", false, http.StatusConflict, "", map[string]string{"tag": tag})
+		} else if !errors.Is(err, errdef.ErrNotFound) {
+			return ociErrorEnvelope(s, err, true)
 		}
 	}
 

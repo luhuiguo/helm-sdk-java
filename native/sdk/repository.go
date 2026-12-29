@@ -593,8 +593,6 @@ func handlePullRepository(ctx context.Context, raw json.RawMessage) envelope {
 			}
 			return chartErrorEnvelope(err)
 		}
-		loaded, err := loadHelmChart(ctx, chartInput{Type: "ARCHIVE_BYTES", ArchiveBase64: "", Path: ""})
-		_ = loaded
 		// Reload via Helm loader from validated archive bytes.
 		ch, err := loadChartFromCaptured(captured)
 		if err != nil || ch.Name() != cv.Name || ch.Metadata.Version != cv.Version {
