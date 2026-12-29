@@ -1,8 +1,22 @@
 # Quality and Acceptance Ledger
 
-This ledger tracks verified build, native ABI, FFM, packaged-JAR, and live-cluster acceptance evidence for the current `0.1.0-SNAPSHOT` baseline (`helm.sh/helm/v4` **v4.3.3**, C ABI v1 `helm_sdk_abi_version() == 1`, **45 named protocol operations**). It strictly separates locally verified artifacts, live-cluster checks, and remaining pending release gates.
+This ledger tracks verified build, native ABI, FFM, packaged-JAR, and live-cluster acceptance evidence for the `0.1.0` release candidate (`helm.sh/helm/v4` **v4.3.3**, C ABI v1 `helm_sdk_abi_version() == 1`, **45 named protocol operations**). It strictly separates locally verified artifacts, live-cluster checks, CI matrix results, and remaining pending release gates.
 
-## Current Baseline Verification (2026-12-29)
+## Latest Post-Fix Verification (2026-12-29 · Commit `c96bf5f`)
+
+Following the four-round code review fixes (guardrail write-order enforcement via `guardrailPostRenderer` + `guardedStorageDriver`, `NO_HOOKS` hook validation without transforming hooks, `requireHelmOwnership`, per-request SSA `fieldManager`, stable `CREATE` SSA plan pins, `installIfMissing` restricted to `driver.ErrReleaseNotFound`, OCI overwrite check restricted to `errdef.ErrNotFound`, diagnostic value redaction, bounded TTL `pendingCancels`, SQL cache fail-closed, OCI metadata bounds, and `.gitattributes` LF checkout enforcement):
+
+- **GitHub Actions CI matrix ([Run 52548758521](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52548758521)):** **5/6 platforms passed** with full native builds, C ABI smoke, Java FFM tests, and standalone classpath + JPMS packaged-JAR smoke:
+  - `linux-amd64` (`1m39s`, including minimum supported **JDK 22** runtime verification on exact packaged JARs)
+  - `linux-arm64` (`1m22s`)
+  - `windows-amd64` (`9m2s`)
+  - `windows-arm64` (`9m7s`)
+  - `darwin-amd64` (`5m9s`)
+  - `darwin-arm64`: pending (GitHub-hosted `macos-15` runner capacity timeout after 15m; no code or test failure)
+- **Local WSL `linux-amd64` build & FFM verification:** Go 1.27.5, GCC 15.2.0, JDK 27.0.1.1 (`javac --release 22`), Maven 3.10.3; `libhelm_sdk.so` SHA-256 `d09b3a95d975acb0ecbef130847c4f8e0ff6aed46c078b3f7d1a54ae83ffd26b`; `mvn -Pnative-local verify` **26/26 passed, 0 skipped** (12 real FFM tests), Spotless/Checkstyle/SpotBugs clean, `BundledJarSmoke` passed on both classpath and JPMS `--module-path`.
+- **13-phase live Kubernetes acceptance on local WSL `k3s v1.37.4+k3s1` (`containerd://2.3.8-k3s1`, JPMS packaged JARs):** Passed 13/13 including `NO_HOOKS + disallowHooks + createNamespace` zero-write rejection (namespace verified not created), initial `requireSameResourceSet=true`, `NO_HOOKS` renderer scope preservation, live `{{ lookup }}`, `kstatus` readiness, `testRelease` with live `busybox:1.37.0` Pod logs, `requireHelmOwnership` upgrade + `diffRevisions`, custom SSA `fieldManager=k3s-accept-mgr` verified in live `managedFields`, `maxHistory=2` trimming, stable absent `CREATE` SSA preview, `StorageDriver.CONFIGMAP` + `nameTemplate`, and `ClusterImpersonation` + `installIfMissing` returning `CLUSTER_FORBIDDEN`. Disposable namespace deleted cleanly.
+
+## Prior Baseline Verification (2026-12-29 · Commit `df8b546`)
 
 ### Build, Native ABI, FFM, and Dual-Classifier Packaged-JAR Gates
 
@@ -70,7 +84,6 @@ mvn clean verify -Pnative-local -Dhelm.sdk.native.platform=<os>-<arch> -Dhelm.sd
 
 The following verification gates are not yet complete and must be satisfied before any public release claim:
 
-- **Additional OS/architecture runtimes:** Real native builds, C ABI smoke, Java FFM tests, and standalone packaged-JAR smoke on `linux-arm64`, `windows-arm64`, `darwin-amd64`, and `darwin-arm64` (configured in `.github/workflows/ci.yml`, pending CI execution).
-- **Minimum JDK 22 runtime:** Bytecode compiles with `--release 22`, but runtime execution has so far been verified on JDK 27; dedicated JDK 22 runtime execution is configured in Linux CI.
+- **Remaining OS/architecture CI gate:** `darwin-arm64` native build, C ABI smoke, Java FFM tests, and standalone packaged-JAR smoke on a successful `macos-26` runner, plus a single green six-platform CI run for the exact `v0.1.0` tagged commit (required by `.github/workflows/release.yml`). `linux-amd64` (incl. JDK 22 runtime), `linux-arm64`, `windows-amd64`, `windows-arm64`, and `darwin-amd64` have already passed on commit `c96bf5f`.
 - **Additional live infrastructure:** Live PostgreSQL server acceptance for `StorageDriver.SQL` (currently validated via unit/DSN/redaction tests), live Kubernetes clusters outside Helm 4.3.x's 1.34–1.37 window (e.g. 1.26–1.33 / 1.38+), and real external classic chart repositories / OCI registries (GHCR, ECR, GAR, ACR, Harbor).
-- **Release signing & Central Portal publication:** GPG key setup, six-platform `--release` staging, Maven Central namespace verification, and manual Portal validation/publication (see [publishing](publishing.md)).
+- **Release signing & Central Portal publication:** GPG key setup, protected GitHub `central` environment secrets, six-platform `--release` staging (`autoPublish=false`), Maven Central namespace verification, manual Portal validation/publication, and separate `helm-sdk-java-all` aggregate POM deployment (see [publishing](publishing.md)).

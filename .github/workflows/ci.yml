@@ -61,7 +61,7 @@ jobs:
             action_arch: x64
             jdk: temurin
             library: libhelm_sdk.dylib
-          - runner: macos-15
+          - runner: macos-26
             os: darwin
             arch: arm64
             action_arch: arm64

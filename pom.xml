@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>com.luhuiguo.helm</groupId>
   <artifactId>helm-sdk-java</artifactId>
-  <version>0.1.0-SNAPSHOT</version>
+  <version>0.1.0</version>
   <name>Helm SDK Java</name>
   <description>Java bindings for the official Helm Go SDK using the Foreign Function and Memory API.</description>
   <url>https://github.com/luhuiguo/helm-sdk-java</url>
@@ -24,7 +24,7 @@
   <scm>
     <connection>scm:git:https://github.com/luhuiguo/helm-sdk-java.git</connection>
     <developerConnection>scm:git:ssh://git@github.com/luhuiguo/helm-sdk-java.git</developerConnection>
-    <tag>HEAD</tag>
+    <tag>v0.1.0</tag>
     <url>https://github.com/luhuiguo/helm-sdk-java</url>
   </scm>
   <properties>
