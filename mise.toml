@@ -1,0 +1,88 @@
+[tools]
+java = "temurin-27.0.1.1+4"
+maven = "3.10.3"
+go = "1.27.5"
+python = "3.15.3"
+
+[tasks."java:test"]
+description = "Run Java unit tests; real native tests are opt-in"
+run = "mvn test"
+
+[tasks."java:format"]
+description = "Apply Spotless to main/test Java sources and both Maven POMs"
+run = "mvn spotless:apply"
+
+[tasks."java:check"]
+description = "Check Java/POM formatting and Java structure without compiling"
+run = "mvn spotless:check checkstyle:check"
+
+[tasks."license:check"]
+description = "Check SPDX headers in owned native, script and workflow sources; Java is checked by Spotless"
+run = "python scripts/check-license-headers.py"
+
+[tasks."license:apply"]
+description = "Add missing SPDX headers to owned non-Java sources without rewriting existing license text"
+run = "python scripts/check-license-headers.py --apply"
+
+[tasks."native:format"]
+description = "Apply gofmt to native Go sources"
+dir = "native"
+run = "python ../scripts/check-go-format.py --apply"
+
+[tasks."native:format:check"]
+description = "Check native Go formatting without modifying files"
+run = "python scripts/check-go-format.py"
+
+[tasks."native:test"]
+description = "Check SPDX headers, script tests and Go formatting, verify pinned modules, and run native tests and vet"
+dir = "native"
+run = [
+  "python -m unittest discover -s ../scripts -p \"test_*.py\"",
+  "python ../scripts/check-license-headers.py",
+  "python ../scripts/check-go-format.py",
+  "go mod verify",
+  "go test -count=1 -mod=readonly ./...",
+  "go vet -mod=readonly ./...",
+]
+
+[tasks."native:build"]
+description = "Build current host shared library and its SHA-256 sidecar (requires C compiler)"
+run = "sh scripts/build-native.sh"
+run_windows = "pwsh -NoProfile -File scripts/build-native.ps1"
+
+[tasks."native:checksum"]
+description = "Recompute sidecar for current host's existing native library"
+run = "sh scripts/build-native.sh --checksum-only"
+run_windows = "pwsh -NoProfile -File scripts/build-native.ps1 -ChecksumOnly"
+
+[tasks."java:verify"]
+description = "Run Java tests, Spotless, Checkstyle and SpotBugs; native FFM tests are opt-in"
+run = "mvn verify"
+
+[tasks."test"]
+description = "Native Go and Java unit checks (does not require a native binary)"
+run = ["mise run native:test", "mise run java:test"]
+
+[tasks."quality"]
+description = "Run Go formatting/module/tests/vet and full Java verification"
+run = ["mise run native:test", "mise run java:verify"]
+
+[tasks."package"]
+description = "Package the Java core; does not upload"
+run = "mvn package"
+
+[tasks."release:verify"]
+description = "Verify staging of all six native platforms and Java core; no upload"
+run = ["python scripts/prepare-native-artifacts.py --verify-only", "mvn verify"]
+
+[tasks."native:stage"]
+description = "Stage verified native classifier resources (pass --platform <platform> or omit for all)"
+run = "python scripts/prepare-native-artifacts.py"
+
+[tasks."native:package"]
+description = "Verify and package core plus one staged companion (pass -Dhelm.sdk.native.platform=...)"
+run = "mvn -Pnative-local verify"
+
+[tasks."release:stage"]
+description = "Explicit signed Central Portal upload (manual publish, release prerequisites required)"
+run = ["python scripts/prepare-native-artifacts.py --verify-only --release", "mvn -Pcentral-release -Dhelm.sdk.release.ready=true deploy"]

@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+{
+  global:
+    helm_sdk_abi_version;
+    helm_sdk_call;
+    helm_sdk_cancel;
+    helm_sdk_response_length;
+    helm_sdk_free;
+  local:
+    *;
+};

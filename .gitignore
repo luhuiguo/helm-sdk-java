@@ -1,0 +1,14 @@
+/target/
+/native/build/
+/native/dist/
+/.idea/
+*.iml
+/.env
+/.secrets/
+/.bootstrap/
+*.dll
+*.so
+*.dylib
+*.exe
+__pycache__/
+*.pyc

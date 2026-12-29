@@ -1,0 +1,423 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# This workflow stages a validated bundle in Central; it never publishes automatically.
+# Before using it, configure the protected "central" environment and its four secrets.
+name: Stage Maven Central release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Reviewed stable Maven version (X.Y.Z); dispatch from tag vX.Y.Z'
+        required: true
+        type: string
+      ci_run_id:
+        description: 'Successful Native and Java CI run ID for this exact tagged commit'
+        required: true
+        type: string
+      confirm_stage:
+        description: 'Authorize signing and upload for Central validation (not public publishing)'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: central-release
+  cancel-in-progress: false
+
+jobs:
+  provenance:
+    name: Verify release tag and native CI provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+      attempt: ${{ steps.check.outputs.attempt }}
+      artifact_ids: ${{ steps.check.outputs.artifact_ids }}
+      artifacts: ${{ steps.check.outputs.artifacts }}
+    steps:
+      - name: Verify the exact successful CI run and all six artifacts
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          CONFIRM_STAGE: ${{ inputs.confirm_stage }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from datetime import datetime, timedelta
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          version = os.environ["RELEASE_VERSION"]
+          run_id = os.environ["CI_RUN_ID"]
+          commit = os.environ["GITHUB_SHA"]
+          require(repo.lower() == "luhuiguo/helm-sdk-java", "Release is limited to the canonical repository.")
+          require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["CONFIRM_STAGE"] == "true",
+                  "Manual release authorization is required.")
+          require(len(version) <= 50 and re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version) is not None,
+                  "Expected a stable semantic version X.Y.Z.")
+          require(re.fullmatch(r"[1-9][0-9]{0,19}", run_id) is not None, "Invalid CI run ID.")
+          require(os.environ["GITHUB_REF"] == "refs/tags/v" + version, "Dispatch from the exact reviewed release tag.")
+          require(re.fullmatch(r"[0-9a-f]{40}", commit) is not None, "Invalid release commit.")
+          base = f"/repos/{repo}"
+          repo_info = api(base)
+          require(repo_info["default_branch"] == "main", "Review the release branch policy before releasing.")
+          ancestry = api(f"{base}/compare/{commit}...main?per_page=1")
+          require(ancestry["status"] in {"ahead", "identical"} and ancestry["merge_base_commit"]["sha"] == commit,
+                  "The reviewed tag must point to a commit on main.")
+          require(api(f"{base}/commits/v{version}")["sha"] == commit, "Release tag does not resolve to the dispatch commit.")
+          workflow = api(f"{base}/actions/workflows/ci.yml")
+          require(workflow["path"] == ".github/workflows/ci.yml", "Unexpected CI workflow path.")
+          run = api(f"{base}/actions/runs/{run_id}")
+          require(str(run["id"]) == run_id and run["workflow_id"] == workflow["id"], "Wrong CI workflow run.")
+          require(run["path"].split("@", 1)[0] == ".github/workflows/ci.yml", "Wrong CI workflow source.")
+          require(run["repository"]["id"] == repo_info["id"] and run["head_repository"]["id"] == repo_info["id"],
+                  "CI must run on this repository, not a fork.")
+          require(run["head_sha"] == commit and run["event"] in {"push", "workflow_dispatch"},
+                  "CI must be a non-PR run of the exact tagged commit.")
+          require(run["status"] == "completed" and run["conclusion"] == "success", "CI has not succeeded.")
+          attempt = run["run_attempt"]
+          require(isinstance(attempt, int) and attempt > 0, "Invalid CI run attempt.")
+
+          platforms = {f"{os_name}-{arch}" for os_name in ("linux", "windows", "darwin") for arch in ("amd64", "arm64")}
+          jobs = api(f"{base}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+          expected_jobs = {f"Native and Java / {platform}" for platform in platforms}
+          matched_jobs = [job for job in jobs["jobs"] if job["name"] in expected_jobs]
+          require(len(matched_jobs) == 6 and {job["name"] for job in matched_jobs} == expected_jobs,
+                  "All six native jobs must run in the successful CI attempt; rerun all jobs if needed.")
+          require(all(job["status"] == "completed" and job["conclusion"] == "success" for job in matched_jobs),
+                  "A native platform job did not succeed.")
+
+          response = api(f"{base}/actions/runs/{run_id}/artifacts?per_page=100")
+          expected_artifacts = {"native-" + platform for platform in platforms}
+          job_by_name = {job["name"]: job for job in matched_jobs}
+          # Filter to artifacts uploaded during the current successful attempt window so reruns work cleanly.
+          current_found = []
+          for artifact in response["artifacts"]:
+              if artifact["name"] not in expected_artifacts:
+                  continue
+              job = job_by_name["Native and Java / " + artifact["name"].removeprefix("native-")]
+              created = datetime.fromisoformat(artifact["created_at"].replace("Z", "+00:00"))
+              started = datetime.fromisoformat(job["started_at"].replace("Z", "+00:00"))
+              completed = datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00")) + timedelta(seconds=60)
+              if started <= created <= completed:
+                  current_found.append(artifact)
+          require(len(current_found) == 6 and {artifact["name"] for artifact in current_found} == expected_artifacts,
+                  "Expected six exact native CI artifacts for the current successful attempt.")
+          artifacts = []
+          for artifact in sorted(current_found, key=lambda item: item["name"]):
+              source = artifact["workflow_run"]
+              require(not artifact["expired"] and artifact["size_in_bytes"] > 0, "Expired or empty native artifact.")
+              require(source["id"] == run["id"] and source["head_sha"] == commit and
+                      source["repository_id"] == repo_info["id"] and source["head_repository_id"] == repo_info["id"],
+                      "Artifact provenance does not match the reviewed release commit.")
+              digest = artifact.get("digest")
+              require(isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is not None,
+                      "Artifact integrity digest is missing.")
+              require(isinstance(artifact["id"], int) and artifact["id"] > 0, "Invalid artifact ID.")
+              artifacts.append({"id": artifact["id"], "name": artifact["name"], "digest": digest})
+          require(len({artifact["id"] for artifact in artifacts}) == 6, "Duplicate artifact ID.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"commit={commit}\nattempt={attempt}\n")
+              out.write("artifact_ids=" + ",".join(str(a["id"]) for a in artifacts) + "\n")
+              out.write("artifacts=" + json.dumps(artifacts, separators=(",", ":")) + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## Release provenance verified\nVersion: `{version}`\n\nTag commit: `{commit}`\n\nCI run: {run_id}, attempt {attempt}\n\n")
+              for artifact in artifacts:
+                  summary.write(f"- {artifact['name']}: artifact {artifact['id']}, `{artifact['digest']}`\n")
+          PY
+
+  stage:
+    name: Sign and stage core plus six native classifiers
+    needs: provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Repository administrators must preconfigure required reviewers and tag rules.
+    # Do not put publication credentials in repository-wide secrets.
+    environment: central
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.provenance.outputs.commit }}
+          persist-credentials: false
+      - name: Recheck the immutable CI artifact IDs after approval
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          CI_RUN_ID: ${{ inputs.ci_run_id }}
+          EXPECTED_COMMIT: ${{ needs.provenance.outputs.commit }}
+          EXPECTED_ATTEMPT: ${{ needs.provenance.outputs.attempt }}
+          EXPECTED_ARTIFACTS: ${{ needs.provenance.outputs.artifacts }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import xml.etree.ElementTree as ET
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = f"/repos/{repo}"
+          version = os.environ["RELEASE_VERSION"]
+          commit = os.environ["EXPECTED_COMMIT"]
+          run_id = os.environ["CI_RUN_ID"]
+          require(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == commit,
+                  "Checked-out commit does not match provenance.")
+          require(os.environ["GITHUB_REF"] == "refs/tags/v" + version and
+                  api(f"{base}/commits/v{version}")["sha"] == commit, "Release tag changed.")
+          ancestry = api(f"{base}/compare/{commit}...main?per_page=1")
+          require(ancestry["status"] in {"ahead", "identical"} and ancestry["merge_base_commit"]["sha"] == commit,
+                  "The tag is no longer on main.")
+          run = api(f"{base}/actions/runs/{run_id}")
+          require(run["status"] == "completed" and run["conclusion"] == "success" and
+                  str(run["run_attempt"]) == os.environ["EXPECTED_ATTEMPT"] and run["head_sha"] == commit,
+                  "CI run changed while approval was pending.")
+          require(run["workflow_id"] == api(f"{base}/actions/workflows/ci.yml")["id"] and
+                  run["event"] in {"push", "workflow_dispatch"} and
+                  run["path"].split("@", 1)[0] == ".github/workflows/ci.yml" and
+                  run["repository"]["full_name"].lower() == repo.lower() and run["head_repository"]["full_name"].lower() == repo.lower(),
+                  "CI repository/workflow no longer matches provenance.")
+          artifacts = json.loads(os.environ["EXPECTED_ARTIFACTS"])
+          require(len(artifacts) == 6, "Missing previously verified artifacts.")
+          for expected in artifacts:
+              current = api(f"{base}/actions/artifacts/{expected['id']}")
+              require(all(current[key] == expected[key] for key in ("id", "name", "digest")) and
+                      not current["expired"] and current["workflow_run"]["id"] == run["id"] and
+                      current["workflow_run"]["head_sha"] == commit, "Verified native artifact changed or expired.")
+
+          ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+          pom = ET.parse("pom.xml").getroot()
+          require(pom.findtext("m:groupId", namespaces=ns) == "com.luhuiguo.helm" and
+                  pom.findtext("m:artifactId", namespaces=ns) == "helm-sdk-java" and
+                  pom.findtext("m:version", namespaces=ns) == version, "Maven release coordinates must match the tag.")
+          require(pom.findtext("m:scm/m:tag", namespaces=ns) == "v" + version, "pom.xml <scm><tag> must equal v" + version)
+          all_pom = ET.parse("all/pom.xml").getroot()
+          require(all_pom.findtext("m:scm/m:tag", namespaces=ns) == "v" + version, "all/pom.xml <scm><tag> must equal v" + version)
+          require(not pom.findall("m:modules/m:module", ns), "This workflow stages only the SDK core and its attached classifiers.")
+          profiles = pom.findall("m:profiles/m:profile", ns)
+          release = [profile for profile in profiles if profile.findtext("m:id", namespaces=ns) == "central-release"]
+          require(len(release) == 1, "Missing explicit central-release profile.")
+          plugins = release[0].findall("m:build/m:plugins/m:plugin", ns)
+          central = [plugin for plugin in plugins
+                     if plugin.findtext("m:groupId", namespaces=ns) == "org.sonatype.central" and
+                     plugin.findtext("m:artifactId", namespaces=ns) == "central-publishing-maven-plugin"]
+          require(len(central) == 1 and
+                  central[0].findtext("m:configuration/m:autoPublish", namespaces=ns) == "false" and
+                  central[0].findtext("m:configuration/m:publishingServerId", namespaces=ns) == "central",
+                  "Central must use manual publishing and the central server ID.")
+          PY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.ci_run_id }}
+          artifact-ids: ${{ needs.provenance.outputs.artifact_ids }}
+          path: ${{ runner.temp }}/verified-native-ci
+          merge-multiple: false
+          digest-mismatch: error
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+          architecture: x64
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: x64
+          overwrite-settings: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          architecture: x64
+          cache: false
+      - name: Validate downloaded native files, exact CI companion JARs, and license records
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import zipfile
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def file_hash(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          def zip_hash(archive, name):
+              with archive.open(name) as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          version = os.environ["RELEASE_VERSION"]
+          root = Path(os.environ["RUNNER_TEMP"]) / "verified-native-ci"
+          platform_lib = {f"{os_name}-{arch}": library
+                          for os_name, library in (("linux", "libhelm_sdk.so"), ("windows", "helm_sdk.dll"), ("darwin", "libhelm_sdk.dylib"))
+                          for arch in ("amd64", "arm64")}
+          require({path.name for path in root.iterdir()} == {"native-" + platform for platform in platform_lib},
+                  "Downloaded artifact directories do not match the six verified IDs.")
+          for platform, library in platform_lib.items():
+              source = root / f"native-{platform}"
+              require(source.is_dir() and not source.is_symlink(), "Nonregular artifact directory.")
+              require(not any(path.is_symlink() for path in source.rglob("*")), "Symlink within CI artifact.")
+              raw_dir = source / "native" / "build" / platform
+              companion = source / "target" / f"helm-sdk-java-{version}-native-{platform}.jar"
+              binary = raw_dir / library
+              sidecar = raw_dir / f"{library}.sha256"
+              notice = raw_dir / "THIRD-PARTY-NOTICES.txt"
+              metadata = raw_dir / "dependency-metadata.json"
+              require({path.relative_to(source).as_posix() for path in source.rglob("*") if path.is_file()}
+                      == {path.relative_to(source).as_posix() for path in (companion, binary, sidecar, notice, metadata)},
+                      f"Unexpected or missing file in CI artifact {platform}.")
+              digest = file_hash(binary)
+              require(sidecar.read_bytes() == (digest + "\n").encode("ascii"), "Incorrect native SHA-256 sidecar.")
+              data = json.loads(metadata.read_text(encoding="utf-8"))
+              os_name, arch = platform.split("-")
+              require(data.get("artifacts") == [{"os": os_name, "arch": arch, "file": library, "sha256": digest}] and
+                      data.get("goModules") and data.get("goToolchain") and data.get("cRuntimeNoticeFiles") and
+                      data.get("nativeToolchain") and notice.stat().st_size > 0,
+                      f"Incomplete or mismatched native licensing/dependency records for {platform}.")
+              build = json.loads(subprocess.check_output(["go", "version", "-m", "-json", str(binary)], text=True))
+              settings = {item["Key"]: item.get("Value") for item in build["Settings"]}
+              require(settings.get("GOOS") == os_name and settings.get("GOARCH") == arch and
+                      settings.get("CGO_ENABLED") == "1" and data["goToolchain"]["version"] == build["GoVersion"],
+                      f"Go build identity does not match metadata for {platform}.")
+              require(not any(dep.get("Replace") for dep in build["Deps"]), "Release cannot use replaced native Go modules.")
+              linked = sorted((dep["Path"], dep["Version"], dep["Sum"]) for dep in build["Deps"])
+              recorded = sorted((dep["path"], dep["version"], dep["goSum"]) for dep in data["goModules"])
+              require(linked == recorded, f"Go module inventory does not match {platform}.")
+              mod = json.loads(subprocess.check_output(["go", "mod", "edit", "-json", "native/go.mod"], text=True))
+              helm_reqs = [r for r in mod.get("Require", []) if r["Path"] == "helm.sh/helm/v4" and not r.get("Indirect")]
+              require(len(helm_reqs) == 1 and sum(path == "helm.sh/helm/v4" and ver == helm_reqs[0]["Version"] for path, ver, _ in linked) == 1,
+                      "Native binary does not contain the pinned Helm SDK.")
+              records = data["goToolchain"]["legalFiles"] + data["cRuntimeNoticeFiles"]
+              for dependency in data["goModules"]:
+                  require(dependency.get("legalFiles"), "Missing dependency legal files.")
+                  records.extend(dependency["legalFiles"])
+              notice_text = notice.read_bytes()
+              for record in records:
+                  text_digest = record["textSha256"]
+                  require(re.fullmatch(r"[0-9a-f]{64}", text_digest) is not None and
+                          f"SHA-256: {text_digest}\n".encode("ascii") in notice_text,
+                          "Native legal text reference is missing.")
+              prefix = f"META-INF/helm-sdk/native/{platform}"
+              expected = {
+                  f"{prefix}/{library}": binary, f"{prefix}/{library}.sha256": sidecar,
+                  "META-INF/THIRD-PARTY-NOTICES.txt": notice, "META-INF/dependency-metadata.json": metadata,
+                  "META-INF/LICENSE": Path("LICENSE"),
+              }
+              with zipfile.ZipFile(companion) as archive:
+                  require(len(archive.namelist()) == len(set(archive.namelist())), "Duplicate entries in CI companion JAR.")
+                  for name, path in expected.items():
+                      require(zip_hash(archive, name) == file_hash(path), f"CI companion mismatch {platform}: {name}")
+                  marker = f"groupId=com.luhuiguo.helm\nartifactId=helm-sdk-java\nversion={version}\nclassifier=native-{platform}\n".encode("ascii")
+                  require(archive.read(f"{prefix}/sdk.properties") == marker, "Wrong CI companion version marker.")
+              destination = Path("native") / "build" / platform
+              destination.mkdir(parents=True, exist_ok=False)
+              for path in (binary, sidecar, notice, metadata):
+                  shutil.copyfile(path, destination / path.name)
+              print(f"Verified {platform} binary {digest} and exact CI companion.")
+          PY
+          python3 scripts/prepare-native-artifacts.py --release
+          python3 scripts/prepare-native-artifacts.py --verify-only --release
+      - name: Verify all release packages and run local native FFM tests without publishing credentials
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          library="$PWD/native/build/linux-amd64/libhelm_sdk.so"
+          mvn -B -ntp -f pom.xml -Pcentral-release -Dhelm.sdk.release.ready=true -Dgpg.skip=true \
+            "-Dhelm.sdk.native.library=$library" clean verify
+          python3 scripts/verify-native.py ffm linux amd64
+          python3 scripts/prepare-native-artifacts.py --verify-jars --release
+          (cd native && go build -mod=readonly -trimpath -o build/mockcluster.exe ./testdata/mockcluster)
+          java --enable-native-access=ALL-UNNAMED \
+            -cp "target/test-classes:target/helm-sdk-java-$RELEASE_VERSION.jar:target/helm-sdk-java-$RELEASE_VERSION-native-linux-amd64.jar" \
+            com.luhuiguo.helm.smoke.BundledJarSmoke native/build/mockcluster.exe
+          java --module-path "target/helm-sdk-java-$RELEASE_VERSION.jar:target/helm-sdk-java-$RELEASE_VERSION-native-linux-amd64.jar" \
+            --add-modules com.luhuiguo.helm,com.luhuiguo.helm.runtime.linux.amd64 \
+            --enable-native-access=com.luhuiguo.helm \
+            -cp target/test-classes \
+            com.luhuiguo.helm.smoke.BundledJarSmoke native/build/mockcluster.exe
+      - name: Prepare isolated Maven Central settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$RUNNER_TEMP/helm-central-settings"
+      - name: Import protected signing key and configure Central
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: x64
+          server-id: central
+          server-username-env-var: CENTRAL_TOKEN_USERNAME
+          server-password-env-var: CENTRAL_TOKEN_PASSWORD
+          settings-path: ${{ runner.temp }}/helm-central-settings
+          overwrite-settings: true
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase-env-var: MAVEN_GPG_PASSPHRASE
+      - name: Stage a signed validated bundle in Central (manual publication only)
+        shell: bash
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$CENTRAL_TOKEN_USERNAME"
+          test -n "$CENTRAL_TOKEN_PASSWORD"
+          test -n "$MAVEN_GPG_PASSPHRASE"
+          test -n "${GNUPGHOME:-}"
+          test -d "$GNUPGHOME"
+          test "$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { n++ } END { print n+0 }')" -eq 1
+          python3 scripts/prepare-native-artifacts.py --verify-jars --release
+          # The POM repeats staging and JAR verification before GPG signing in the
+          # verify phase. Tests were already run against these packages above.
+          # Deliberately do not build/deploy the separate helm-sdk-java-all POM.
+          mvn -B -ntp --settings "$RUNNER_TEMP/helm-central-settings/settings.xml" -f pom.xml \
+            -Pcentral-release -Dhelm.sdk.release.ready=true -Dgpg.skip=false -DskipTests=true \
+            -DautoPublish=false -DwaitUntil=validated deploy
+          printf '## Staging complete\n\nVersion %s was uploaded for Central validation. This workflow did not publish it.\n\nReview the deployment in [Central Portal](https://central.sonatype.com/publishing/deployments), then manually publish. The aggregate POM is not part of this deployment.\n' \
+            "$RELEASE_VERSION" >> "$GITHUB_STEP_SUMMARY"
+      - name: Explain recovery for an uncertain upload
+        if: failure()
+        shell: bash
+        run: |
+          printf 'If an upload was attempted, inspect the Central Portal deployment state before retrying. Do not assume a workflow failure means nothing was uploaded.\n' >> "$GITHUB_STEP_SUMMARY"

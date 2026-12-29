@@ -1,0 +1,25 @@
+# Publishing to Maven Central
+
+The public GitHub repository is `https://github.com/luhuiguo/helm-sdk-java`; local review is required before the first push. The project is not yet published. Do not release snapshots as stable versions, skip missing native platforms, or upload unreviewed source.
+
+## Account and signing
+
+- Sign in to [Central Portal](https://central.sonatype.com/) and verify `com.luhuiguo` namespace entitlement before publishing `com.luhuiguo.helm`. See the [official migration notice](https://central.sonatype.org/pages/ossrh-eol/) and [namespace validation](https://central.sonatype.org/register/namespace/).
+- Generate a fresh Portal user token. The local Maven `settings.xml` must contain exactly one server ID `central`; use the token pair, not website credentials. Do not commit or print tokens. A GPG signing key with an approved public identity and verifiable public key is required; unlock it through a protected GPG agent or protected CI environment secrets, never a plaintext passphrase in POM or committed settings.
+- The project uses Apache-2.0 and publishes actual Java source, Javadoc, and zero-dependency shaded core JARs (relocating internal Jackson 3 into `com.luhuiguo.helm.internal.shaded.*` via a dependency-reduced POM). All native classifier JARs carry distinct `Automatic-Module-Name` headers (`com.luhuiguo.helm.runtime.<os>.<arch>`), exact SHA-256 sidecars, coordinate markers, and per-platform third-party notices/metadata.
+
+## Release gates
+
+1. Review source, all staged paths, and test results. After approved push, run the six-host GitHub Actions matrix. Require a real native build, binary/link check, C ABI smoke, Java FFM tests, and standalone classpath + JPMS `--module-path` packaged JAR smoke on **each** advertised OS/architecture. Download verified artifacts from the same reviewed commit and matching compiler/Go/Helm versions. No placeholders. Run `python scripts/prepare-native-artifacts.py --release` to stage all six with strict per-platform notice provenance, and `--verify-only --release` immediately before packaging/upload. Local development snapshots can package one platform with `-Pnative-local` without uploading.
+2. Choose a new immutable release version and set it consistently in root `pom.xml` and `all/pom.xml`. Set `<scm><tag>` in both POMs to `v<version>` and update `<project.build.outputTimestamp>` for reproducible Maven JARs; stage native markers again for that version. Run `mvn verify`, local source/Javadoc generation, and independent classpath + `--module-path` consumer smoke tests. Verify `all/pom.xml` dependency versions/classifiers.
+3. Sign and stage the core and all six companion classifier attachments together using `mvn -Pcentral-release -Dhelm.sdk.release.ready=true deploy` only after owner approval. The profile uses Central Publishing plugin with `autoPublish=false`. Inspect the validation result in the Portal and explicitly publish the validated deployment. Avoid duplicate releases when the upload result is uncertain.
+4. Verify the exact new POM/core/classifiers downloaded from Central with a fresh consumer cache, then stage and release `all/pom.xml` separately using the same release version and `mvn -f all/pom.xml -Pcentral-release -Dhelm.sdk.release.ready=true deploy`. Do not publish an aggregate that references unavailable artifacts.
+
+Official references: [Maven Central requirements](https://central.sonatype.org/publish/requirements/), [Maven plugin](https://central.sonatype.org/publish/publish-portal-maven/), [immutability](https://central.sonatype.org/publish/requirements/immutability/). A local JAR or a Portal `VALIDATED` state is not a published Maven release.
+
+## GitHub Actions release configuration (after repository review)
+
+1. In GitHub repository settings create the `central` deployment environment with required reviewers and an allowed release-tag policy. Add environment secrets: `CENTRAL_TOKEN_USERNAME`, `CENTRAL_TOKEN_PASSWORD`, `GPG_PRIVATE_KEY` (ASCII-armored signing private key), and `GPG_PASSPHRASE`. Never expose secrets in pull request jobs or logs. The regular native CI matrix has no publication secrets.
+2. Generate a dedicated signing key locally if none exists (`gpg --full-generate-key`, RSA 4096 is a conservative choice), verify the full fingerprint, and publish **only the public key** to the supported keyserver per [Central GPG requirements](https://central.sonatype.org/publish/requirements/gpg/). Back up the protected private key and revocation certificate securely; never commit them.
+3. Release staging consumes the verified six-platform artifacts from the successful CI run for the exact tagged commit on `main`. Once pushed after review and the exact release tag has a successful six-platform CI run, dispatch `.github/workflows/release.yml` on that tag (`gh workflow run release.yml --ref v0.1.0 -f version=0.1.0 -f ci_run_id=<successful-run-id> -f confirm_stage=true`). Inspect the validated deployment and manually publish in Central Portal.
+4. Verify the core and all classifier artifacts actually resolve from Central before staging the aggregate `helm-sdk-java-all` POM.

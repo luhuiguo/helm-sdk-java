@@ -1,0 +1,256 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Native and Java CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  GOMAXPROCS: '2'
+  GOFLAGS: '-p=2 -mod=readonly'
+  CGO_ENABLED: '1'
+  MAVEN_OPTS: '-Xmx1536m'
+
+jobs:
+  native:
+    name: Native and Java / ${{ matrix.os }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os: linux
+            arch: amd64
+            action_arch: x64
+            jdk: temurin
+            library: libhelm_sdk.so
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
+            action_arch: arm64
+            jdk: temurin
+            library: libhelm_sdk.so
+          - runner: windows-2025
+            os: windows
+            arch: amd64
+            action_arch: x64
+            jdk: temurin
+            library: helm_sdk.dll
+          - runner: windows-11-arm
+            os: windows
+            arch: arm64
+            action_arch: arm64
+            jdk: microsoft
+            library: helm_sdk.dll
+          - runner: macos-15-intel
+            os: darwin
+            arch: amd64
+            action_arch: x64
+            jdk: temurin
+            library: libhelm_sdk.dylib
+          - runner: macos-15
+            os: darwin
+            arch: arm64
+            action_arch: arm64
+            jdk: temurin
+            library: libhelm_sdk.dylib
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          architecture: ${{ matrix.action_arch }}
+          cache: true
+          cache-dependency-path: native/go.sum
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: ${{ matrix.jdk }}
+          java-version: '25'
+          architecture: ${{ matrix.action_arch }}
+          cache: maven
+          overwrite-settings: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+          architecture: ${{ matrix.action_arch }}
+      - name: Verify runner, Go, and JVM architecture
+        shell: pwsh
+        env:
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go version
+          java --version
+          python --version
+          mvn --version
+          python scripts/verify-native.py host $env:TARGET_OS $env:TARGET_ARCH
+          if ($LASTEXITCODE -ne 0) { throw 'Native architecture verification failed.' }
+      - name: Set up pinned Windows C compiler
+        if: matrix.os == 'windows'
+        shell: pwsh
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: ./scripts/setup-windows-native-ci.ps1 -Arch $env:TARGET_ARCH
+      - name: Set up POSIX native C compiler
+        if: matrix.os != 'windows'
+        shell: bash
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          set -eu
+          if [ "$TARGET_OS" = darwin ]; then
+            cc="$(brew --prefix llvm@18)/bin/clang"
+            "$cc" --version | grep -F 'clang version 18.1.8'
+            sdk="$(xcrun --sdk macosx --show-sdk-path)"
+            printf '%s\n' "SDKROOT=$sdk" "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+          else
+            cc="$(command -v gcc)"
+          fi
+          test -x "$cc"
+          "$cc" --version
+          printf '%s\n' "CC=$cc" "HELM_NATIVE_COMPILER=$cc" >> "$GITHUB_ENV"
+      - name: Go unit tests and lint
+        shell: pwsh
+        working-directory: native
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m unittest discover -s ../scripts -p "test_*.py"
+          if ($LASTEXITCODE -ne 0) { throw 'Python tooling regression tests failed.' }
+          python ../scripts/check-license-headers.py
+          if ($LASTEXITCODE -ne 0) { throw 'SPDX license header check failed.' }
+          python ../scripts/check-go-format.py
+          if ($LASTEXITCODE -ne 0) { throw 'Go formatting check failed.' }
+          go mod verify
+          if ($LASTEXITCODE -ne 0) { throw 'Go module verification failed.' }
+          go test -count=1 -mod=readonly ./...
+          if ($LASTEXITCODE -ne 0) { throw 'Go unit tests failed.' }
+          go vet -mod=readonly ./...
+          if ($LASTEXITCODE -ne 0) { throw 'Go vet failed.' }
+      - name: Build native library and SHA-256
+        shell: pwsh
+        env:
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TARGET_OS -eq 'windows') {
+            ./scripts/build-native.ps1 -CompilerPath $env:HELM_NATIVE_COMPILER
+          } else {
+            sh scripts/build-native.sh
+            if ($LASTEXITCODE -ne 0) { throw 'Native build failed.' }
+          }
+      - name: Verify binary and real C ABI
+        shell: pwsh
+        env:
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          NATIVE_FILE: native/build/${{ matrix.os }}-${{ matrix.arch }}/${{ matrix.library }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/verify-native.py binary $env:TARGET_OS $env:TARGET_ARCH
+          if ($LASTEXITCODE -ne 0) { throw 'Native binary verification failed.' }
+          python scripts/verify-native.py linked $env:TARGET_OS $env:TARGET_ARCH
+          if ($LASTEXITCODE -ne 0) { throw 'Unexpected native dynamic-library dependencies.' }
+          Push-Location native
+          try {
+            go build -mod=readonly -trimpath -o build/mockcluster.exe ./testdata/mockcluster
+            if ($LASTEXITCODE -ne 0) { throw 'Synthetic cluster fixture build failed.' }
+          } finally { Pop-Location }
+          python native/testdata/abi_smoke.py $env:NATIVE_FILE native/build/mockcluster.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Native C ABI tests failed.' }
+      - name: Generate exact native license and dependency metadata
+        shell: pwsh
+        env:
+          NATIVE_PLATFORM: ${{ matrix.os }}-${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/generate-native-notices.py --platform $env:NATIVE_PLATFORM --compiler $env:HELM_NATIVE_COMPILER
+          if ($LASTEXITCODE -ne 0) { throw 'Native notice inventory failed.' }
+          python scripts/prepare-native-artifacts.py --platform $env:NATIVE_PLATFORM
+          if ($LASTEXITCODE -ne 0) { throw 'Native companion staging failed.' }
+      - name: Build and verify Java core and native companion, execute real FFM tests
+        shell: pwsh
+        env:
+          NATIVE_PLATFORM: ${{ matrix.os }}-${{ matrix.arch }}
+          NATIVE_FILE: native/build/${{ matrix.os }}-${{ matrix.arch }}/${{ matrix.library }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $library = (Resolve-Path -LiteralPath $env:NATIVE_FILE).Path
+          mvn -B -ntp clean verify -Pnative-local "-Dhelm.sdk.native.platform=$env:NATIVE_PLATFORM" "-Dhelm.sdk.native.library=$library"
+          if ($LASTEXITCODE -ne 0) { throw 'Java verification, package, or tests failed.' }
+          python scripts/verify-native.py ffm "${{ matrix.os }}" "${{ matrix.arch }}"
+          if ($LASTEXITCODE -ne 0) { throw 'Real Java FFM tests did not execute.' }
+      - name: Verify packaged classifier resources
+        shell: pwsh
+        env:
+          NATIVE_PLATFORM: ${{ matrix.os }}-${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/prepare-native-artifacts.py --platform $env:NATIVE_PLATFORM --verify-jars
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged classifier verification failed.' }
+      - name: Smoke test the actual Maven core and native companion JARs (classpath + JPMS module-path)
+        shell: pwsh
+        env:
+          NATIVE_PLATFORM: ${{ matrix.os }}-${{ matrix.arch }}
+          NATIVE_MODULE: com.luhuiguo.helm.runtime.${{ matrix.os }}.${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $native = @(Get-ChildItem -LiteralPath target -File -Filter "helm-sdk-java-*-native-$env:NATIVE_PLATFORM.jar")
+          if ($native.Count -ne 1) { throw 'Expected exactly one native companion JAR.' }
+          $coreName = $native[0].Name.Replace("-native-$env:NATIVE_PLATFORM.jar", ".jar")
+          $core = (Resolve-Path -LiteralPath (Join-Path target $coreName)).Path
+          $testClasses = (Resolve-Path -LiteralPath target/test-classes).Path
+          $cp = @($testClasses, $core, $native[0].FullName) -join [IO.Path]::PathSeparator
+          java --enable-native-access=ALL-UNNAMED -cp $cp com.luhuiguo.helm.smoke.BundledJarSmoke native/build/mockcluster.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Actual JAR classpath smoke test failed.' }
+          $mp = @($core, $native[0].FullName) -join [IO.Path]::PathSeparator
+          java --module-path $mp --add-modules "com.luhuiguo.helm,$env:NATIVE_MODULE" --enable-native-access=com.luhuiguo.helm -cp $testClasses com.luhuiguo.helm.smoke.BundledJarSmoke native/build/mockcluster.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Actual JAR JPMS module-path smoke test failed.' }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        with:
+          distribution: temurin
+          java-version: '22'
+          architecture: x64
+          overwrite-settings: false
+      - name: Verify minimum supported JDK on the exact packaged JARs
+        if: matrix.os == 'linux' && matrix.arch == 'amd64'
+        shell: bash
+        run: |
+          set -eu
+          java -XshowSettings:properties -version 2>&1 | grep -E 'java.specification.version = 22$'
+          shopt -s nullglob
+          natives=(target/helm-sdk-java-*-native-linux-amd64.jar)
+          test "${#natives[@]}" -eq 1
+          core="${natives[0]%-native-linux-amd64.jar}.jar"
+          test -r "$core"
+          java --enable-native-access=ALL-UNNAMED -cp "target/test-classes:$core:${natives[0]}" com.luhuiguo.helm.smoke.BundledJarSmoke native/build/mockcluster.exe
+          java --module-path "$core:${natives[0]}" --add-modules com.luhuiguo.helm,com.luhuiguo.helm.runtime.linux.amd64 --enable-native-access=com.luhuiguo.helm -cp target/test-classes com.luhuiguo.helm.smoke.BundledJarSmoke native/build/mockcluster.exe
+      - name: Attach verified native build to CI run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            native/build/${{ matrix.os }}-${{ matrix.arch }}/${{ matrix.library }}
+            native/build/${{ matrix.os }}-${{ matrix.arch }}/${{ matrix.library }}.sha256
+            native/build/${{ matrix.os }}-${{ matrix.arch }}/THIRD-PARTY-NOTICES.txt
+            native/build/${{ matrix.os }}-${{ matrix.arch }}/dependency-metadata.json
+            target/helm-sdk-java-*-native-${{ matrix.os }}-${{ matrix.arch }}.jar
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 6
