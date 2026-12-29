@@ -87,14 +87,23 @@ def platform_runtime(os_name, arch, compiler):
             archive_sha = "229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6"
         files = [(runtime_dir / n, runtime_dir, url) for n, url in sorted(sources.items())]
     elif os_name == "darwin":
-        if "clang version 18.1.8" not in version or "apple-darwin" not in triple:
-            raise RuntimeError("macOS requires the runner-image Homebrew LLVM 18.1.8 compiler")
-        sources = {
-            "llvm-18.1.8-compiler-rt.txt": "https://github.com/llvm/llvm-project/blob/llvmorg-18.1.8/compiler-rt/LICENSE.TXT",
-            "llvm-18.1.8-llvm.txt": "https://github.com/llvm/llvm-project/blob/llvmorg-18.1.8/llvm/LICENSE.TXT",
-        }
+        if arch == "arm64":
+            if "clang version 20.1.8" not in version or "apple-darwin" not in triple:
+                raise RuntimeError("macOS arm64 requires the runner-image Homebrew LLVM 20.1.8 compiler")
+            sources = {
+                "llvm-20.1.8-compiler-rt.txt": "https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/compiler-rt/LICENSE.TXT",
+                "llvm-20.1.8-llvm.txt": "https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/llvm/LICENSE.TXT",
+            }
+            source = "https://github.com/llvm/llvm-project/tree/llvmorg-20.1.8"
+        else:
+            if "clang version 18.1.8" not in version or "apple-darwin" not in triple:
+                raise RuntimeError("macOS amd64 requires the runner-image Homebrew LLVM 18.1.8 compiler")
+            sources = {
+                "llvm-18.1.8-compiler-rt.txt": "https://github.com/llvm/llvm-project/blob/llvmorg-18.1.8/compiler-rt/LICENSE.TXT",
+                "llvm-18.1.8-llvm.txt": "https://github.com/llvm/llvm-project/blob/llvmorg-18.1.8/llvm/LICENSE.TXT",
+            }
+            source = "https://github.com/llvm/llvm-project/tree/llvmorg-18.1.8"
         files = [(runtime_dir / n, runtime_dir, url) for n, url in sorted(sources.items())]
-        source = "https://github.com/llvm/llvm-project/tree/llvmorg-18.1.8"
         archive_sha = None
     elif os_name == "linux":
         libgcc = subprocess.check_output([compiler, "-print-libgcc-file-name"], text=True, encoding="utf-8").strip()
