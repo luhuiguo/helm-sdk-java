@@ -341,6 +341,19 @@ func openClusterSession(parent context.Context, conn clusterConnectionInput, rea
 			return nil, errClusterConfig
 		}
 		proxyFunc = http.ProxyURL(pu)
+	} else if restCfg.Proxy != nil {
+		// Honor explicit proxy-url from kubeconfig after validating its scheme and host.
+		probeReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "kubernetes.default.svc"}}
+		pu, perr := restCfg.Proxy(probeReq)
+		if perr != nil {
+			return nil, errClusterConfig
+		}
+		if pu != nil {
+			if (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" {
+				return nil, errClusterConfig
+			}
+			proxyFunc = http.ProxyURL(pu)
+		}
 	}
 
 	tlsCfg, err := buildClusterTLSConfig(restCfg, conn.UseSystemTrustStore)
@@ -348,11 +361,12 @@ func openClusterSession(parent context.Context, conn clusterConnectionInput, rea
 		return nil, errClusterConfig
 	}
 
-	// Enable Keep-Alive within the session so multi-object reads/updates do not
-	// pay dozens or hundreds of redundant TCP + TLS handshakes.
+	// Enable Keep-Alive and HTTP/2 within the session so multi-object reads/updates
+	// avoid redundant TCP + TLS handshakes.
 	transport := &http.Transport{
 		Proxy:                  proxyFunc,
 		DialContext:            (&net.Dialer{Timeout: min(timeout, 30*time.Second), KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:      true,
 		TLSClientConfig:        tlsCfg,
 		TLSHandshakeTimeout:    min(timeout, 15*time.Second),
 		ResponseHeaderTimeout:  timeout,
@@ -1047,9 +1061,17 @@ func classifyClusterError(s *clusterSession, err error, isMutation bool) envelop
 	case httpStatus == http.StatusForbidden || k8sReason == "Forbidden":
 		code = "CLUSTER_FORBIDDEN"
 		msg = "Kubernetes API denied permission (HTTP 403)."
-	case httpStatus == http.StatusNotFound || k8sReason == "NotFound":
+	case errors.Is(err, driver.ErrReleaseNotFound):
 		code = "RELEASE_NOT_FOUND"
-		msg = "Requested Kubernetes resource or release was not found (HTTP 404)."
+		msg = "Helm release was not found."
+	case httpStatus == http.StatusNotFound || k8sReason == "NotFound":
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "release: not found") {
+			code = "RELEASE_NOT_FOUND"
+			msg = "Helm release was not found."
+		} else {
+			code = "CLUSTER_ERROR"
+			msg = "Requested Kubernetes resource was not found (HTTP 404)."
+		}
 	case httpStatus == http.StatusConflict || k8sReason == "Conflict":
 		code = "CONFLICT"
 		msg = "Kubernetes API reported a resource conflict (HTTP 409)."
@@ -1063,7 +1085,7 @@ func classifyClusterError(s *clusterSession, err error, isMutation bool) envelop
 			case strings.Contains(lower, "release: not found"):
 				code = "RELEASE_NOT_FOUND"
 				msg = "Helm release was not found."
-			case strings.Contains(lower, "cannot re-use a name that is still in use"):
+			case strings.Contains(lower, "cannot reuse a name that is still in use") || strings.Contains(lower, "cannot re-use a name that is still in use"):
 				code = "RELEASE_ALREADY_EXISTS"
 				msg = "A Helm release with this name already exists."
 			case strings.Contains(lower, "x509:") || strings.Contains(lower, "tls:"):

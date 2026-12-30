@@ -9,15 +9,23 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
+	pgpecdsa "github.com/ProtonMail/go-crypto/openpgp/ecdsa"
+	pgped25519 "github.com/ProtonMail/go-crypto/openpgp/ed25519"
+	pgped448 "github.com/ProtonMail/go-crypto/openpgp/ed448"
+	pgpeddsa "github.com/ProtonMail/go-crypto/openpgp/eddsa"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 	"helm.sh/helm/v4/pkg/provenance"
 	"sigs.k8s.io/yaml"
@@ -42,20 +50,116 @@ type verifyProvenanceRequest struct {
 }
 
 type verifyProvenanceResult struct {
-	Verified           bool   `json:"verified"`
-	FileName           string `json:"fileName"`
-	ChartName          string `json:"chartName"`
-	ChartVersion       string `json:"chartVersion"`
-	ChartSHA256        string `json:"chartSha256"`
-	ProvenanceSHA256   string `json:"provenanceSha256"`
-	PrimaryFingerprint string `json:"primaryFingerprint"`
-	SigningFingerprint string `json:"signingFingerprint"`
+	Verified           bool     `json:"verified"`
+	FileName           string   `json:"fileName"`
+	ChartName          string   `json:"chartName"`
+	ChartVersion       string   `json:"chartVersion"`
+	ChartSHA256        string   `json:"chartSha256"`
+	ProvenanceSHA256   string   `json:"provenanceSha256"`
+	PrimaryFingerprint string   `json:"primaryFingerprint"`
+	SigningFingerprint string   `json:"signingFingerprint"`
+	SignerIdentities   []string `json:"signerIdentities,omitempty"`
 }
 
+const (
+	kbxBlobTypeHeader    = 1
+	kbxBlobTypeOpenPGP   = 2
+	kbxBlobFlagEphemeral = 0x0002
+	kbxMinBlobLen        = 5
+	kbxOpenPGPHeaderLen  = 16
+)
+
+func isKeyboxData(data []byte) bool {
+	return len(data) >= 12 && data[4] == kbxBlobTypeHeader && string(data[8:12]) == "KBXf"
+}
+
+func extractKeyboxOpenPGPKeys(data []byte) ([]byte, error) {
+	var keyblocks bytes.Buffer
+	for offset := 0; offset < len(data); {
+		rest := data[offset:]
+		if len(rest) < kbxMinBlobLen {
+			return nil, fmt.Errorf("truncated keybox blob header at offset %d", offset)
+		}
+		blobLen := binary.BigEndian.Uint32(rest)
+		if blobLen < kbxMinBlobLen || uint64(blobLen) > uint64(len(rest)) {
+			return nil, fmt.Errorf("invalid keybox blob length at offset %d", offset)
+		}
+		blob := rest[:blobLen]
+		if blob[4] == kbxBlobTypeOpenPGP {
+			if len(blob) < kbxOpenPGPHeaderLen {
+				return nil, fmt.Errorf("truncated OpenPGP keybox blob at offset %d", offset)
+			}
+			flags := binary.BigEndian.Uint16(blob[6:])
+			keyOffset := binary.BigEndian.Uint32(blob[8:])
+			keyLen := binary.BigEndian.Uint32(blob[12:])
+			if uint64(keyOffset)+uint64(keyLen) > uint64(len(blob)) {
+				return nil, fmt.Errorf("out-of-range keyblock in keybox blob at offset %d", offset)
+			}
+			if flags&kbxBlobFlagEphemeral == 0 {
+				keyblocks.Write(blob[keyOffset : keyOffset+keyLen])
+			}
+		}
+		offset += int(blobLen)
+	}
+	if keyblocks.Len() == 0 {
+		return nil, errors.New("keybox contains no OpenPGP keys")
+	}
+	return keyblocks.Bytes(), nil
+}
+
+// readKeyRing supports legacy binary OpenPGP keyrings, GnuPG 2.1+ keybox (.kbx)
+// images, and concatenated multi-block ASCII-armored keyrings (matching official
+// Helm v4 pkg/provenance/sign.go).
 func readKeyRing(raw []byte) (openpgp.EntityList, error) {
+	if isKeyboxData(raw) {
+		extracted, err := extractKeyboxOpenPGPKeys(raw)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(extracted)
+		return openpgp.ReadKeyRing(bytes.NewReader(extracted))
+	}
 	trimmed := bytes.TrimSpace(raw)
-	if bytes.HasPrefix(trimmed, []byte("-----BEGIN PGP ")) {
-		return openpgp.ReadArmoredKeyRing(bytes.NewReader(trimmed))
+	if bytes.HasPrefix(trimmed, []byte("-----BEGIN PGP")) {
+		var ring openpgp.EntityList
+		rest := trimmed
+		for len(rest) > 0 {
+			start := bytes.Index(rest, []byte("-----BEGIN PGP"))
+			if start < 0 {
+				break
+			}
+			rest = rest[start:]
+			endMarker := bytes.Index(rest, []byte("-----END PGP "))
+			if endMarker < 0 {
+				return nil, errors.New("unterminated OpenPGP armor block")
+			}
+			afterEnd := rest[endMarker:]
+			lineEnd := bytes.IndexByte(afterEnd, '\n')
+			var chunk []byte
+			if lineEnd < 0 {
+				chunk = rest
+				rest = nil
+			} else {
+				chunk = rest[:endMarker+lineEnd+1]
+				rest = rest[endMarker+lineEnd+1:]
+			}
+			block, err := armor.Decode(bytes.NewReader(chunk))
+			if err != nil {
+				return nil, err
+			}
+			if block.Type != openpgp.PublicKeyType && block.Type != openpgp.PrivateKeyType {
+				return nil, fmt.Errorf("unexpected OpenPGP armor block type %q", block.Type)
+			}
+			entities, err := openpgp.ReadKeyRing(block.Body)
+			if err != nil {
+				return nil, err
+			}
+			ring = append(ring, entities...)
+		}
+		if len(ring) == 0 {
+			return nil, errors.New("no OpenPGP keys found in armored keyring")
+		}
+		return ring, nil
 	}
 	return openpgp.ReadKeyRing(bytes.NewReader(raw))
 }
@@ -67,6 +171,9 @@ func handleVerifyProvenance(ctx context.Context, raw json.RawMessage) envelope {
 	}
 	if req.ExpectedFileName == "" || !portableName(req.ExpectedFileName) {
 		return failDetails("INVALID_REQUEST", "Provide a portable expectedFileName.", map[string]string{"field": "expectedFileName"})
+	}
+	if req.VerificationTimeEpochSeconds != nil && (*req.VerificationTimeEpochSeconds < 0 || *req.VerificationTimeEpochSeconds > maxSourceDateEpoch) {
+		return failDetails("INVALID_REQUEST", "verificationTimeEpochSeconds out of valid UTC range.", map[string]string{"field": "verificationTimeEpochSeconds"})
 	}
 	captured, err := loadHelmChart(ctx, req.Chart)
 	if err != nil {
@@ -113,29 +220,30 @@ func verifyProvenanceInternal(
 	cfg *packet.Config,
 ) (verifyProvenanceResult, envelope) {
 	block, rest := clearsign.Decode(provBytes)
-	if block == nil || len(bytes.TrimSpace(rest)) != 0 {
+	if block == nil || len(bytes.TrimSpace(rest)) != 0 || block.ArmoredSignature == nil {
 		return verifyProvenanceResult{}, fail("PROVENANCE_VERIFICATION_FAILED", "Provenance file is not a single valid OpenPGP clearsigned block.")
 	}
-	signer, err := openpgp.CheckDetachedSignature(ring, bytes.NewReader(block.Bytes), block.ArmoredSignature.Body, cfg)
+	sigBody, err := io.ReadAll(io.LimitReader(block.ArmoredSignature.Body, ociProvMaxBytes))
+	if err != nil || len(sigBody) == 0 {
+		return verifyProvenanceResult{}, fail("PROVENANCE_VERIFICATION_FAILED", "Could not read OpenPGP signature block.")
+	}
+	signer, err := openpgp.CheckDetachedSignature(ring, bytes.NewReader(block.Bytes), bytes.NewReader(sigBody), cfg)
 	if err != nil || signer == nil || signer.PrimaryKey == nil {
 		return verifyProvenanceResult{}, fail("PROVENANCE_VERIFICATION_FAILED", "OpenPGP cryptographic signature verification failed.")
 	}
 
 	primaryFP := strings.ToUpper(hex.EncodeToString(signer.PrimaryKey.Fingerprint))
 	signingFP := primaryFP
-	// Determine if a signing subkey issued the signature.
-	block2, _ := clearsign.Decode(provBytes)
-	if block2 != nil {
-		if pkt, perr := packet.Read(block2.ArmoredSignature.Body); perr == nil {
-			if sig, ok := pkt.(*packet.Signature); ok {
-				if len(sig.IssuerFingerprint) > 0 {
-					signingFP = strings.ToUpper(hex.EncodeToString(sig.IssuerFingerprint))
-				} else if sig.IssuerKeyId != nil {
-					for _, sk := range signer.Subkeys {
-						if sk.PublicKey != nil && sk.PublicKey.KeyId == *sig.IssuerKeyId {
-							signingFP = strings.ToUpper(hex.EncodeToString(sk.PublicKey.Fingerprint))
-							break
-						}
+	// Inspect the already-decoded signature packet to detect signing subkey issuance.
+	if pkt, perr := packet.Read(bytes.NewReader(sigBody)); perr == nil {
+		if sig, ok := pkt.(*packet.Signature); ok {
+			if len(sig.IssuerFingerprint) > 0 {
+				signingFP = strings.ToUpper(hex.EncodeToString(sig.IssuerFingerprint))
+			} else if sig.IssuerKeyId != nil {
+				for _, sk := range signer.Subkeys {
+					if sk.PublicKey != nil && sk.PublicKey.KeyId == *sig.IssuerKeyId {
+						signingFP = strings.ToUpper(hex.EncodeToString(sk.PublicKey.Fingerprint))
+						break
 					}
 				}
 			}
@@ -169,6 +277,13 @@ func verifyProvenanceInternal(
 	if strings.ToLower(strings.TrimPrefix(expectedSum, "sha256:")) != actualSHA {
 		return verifyProvenanceResult{}, fail("CHART_DIGEST_MISMATCH", "Signed provenance checksum does not match archive bytes.")
 	}
+	identities := make([]string, 0, len(signer.Identities))
+	for id := range signer.Identities {
+		if strings.TrimSpace(id) != "" {
+			identities = append(identities, id)
+		}
+	}
+	slices.Sort(identities)
 	return verifyProvenanceResult{
 		Verified:           true,
 		FileName:           expectedFileName,
@@ -178,6 +293,7 @@ func verifyProvenanceInternal(
 		ProvenanceSHA256:   sha256Hex(provBytes),
 		PrimaryFingerprint: primaryFP,
 		SigningFingerprint: signingFP,
+		SignerIdentities:   identities,
 	}, envelope{OK: true}
 }
 
@@ -358,6 +474,8 @@ func selectSigningKey(ring openpgp.EntityList, expectedFP string, now time.Time)
 			if sk.Revoked(now) || isKeyExpired(sk.PublicKey, sk.Sig, now) {
 				continue
 			}
+			// Require explicit FlagSign on subkeys so encryption/authentication subkeys
+			// without KeyFlags are never selected for chart signing.
 			if !sk.Sig.FlagSign {
 				continue
 			}
@@ -411,7 +529,8 @@ func isKeyExpired(pub *packet.PublicKey, sig *packet.Signature, now time.Time) b
 	return false
 }
 
-// zeroPrivateKey scrubs sensitive private key material from Go heap structs after signing.
+// zeroPrivateKey performs best-effort scrubbing of decrypted private key material
+// from Go heap structs after signing (Go string request fields remain subject to GC).
 func zeroPrivateKey(pk *packet.PrivateKey) {
 	if pk == nil || pk.PrivateKey == nil {
 		return
@@ -432,6 +551,16 @@ func zeroPrivateKey(pk *packet.PrivateKey) {
 		}
 	case *ed25519.PrivateKey:
 		clear(*k)
+	case *pgpecdsa.PrivateKey:
+		if k.D != nil {
+			clear(k.D.Bits())
+		}
+	case *pgpeddsa.PrivateKey:
+		clear(k.D)
+	case *pgped25519.PrivateKey:
+		clear(k.Key)
+	case *pgped448.PrivateKey:
+		clear(k.Key)
 	}
 }
 

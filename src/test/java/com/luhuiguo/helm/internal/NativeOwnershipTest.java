@@ -237,4 +237,29 @@ final class NativeOwnershipTest {
       assertTrue(ranOnExecutor.get());
     }
   }
+
+  @Test
+  void preservesPrimaryExceptionWhenFreeCleanupFails() {
+    HelmException primary = new HelmException(HelmErrorCode.PROTOCOL_ERROR, "primary failure");
+    HelmException freeFailure = new HelmException(HelmErrorCode.NATIVE_CALL_ERROR, "free failed");
+
+    NativeBridge.runCleanupSafely(
+        () -> {
+          throw freeFailure;
+        },
+        primary);
+    assertEquals(1, primary.getSuppressed().length);
+    assertEquals(freeFailure, primary.getSuppressed()[0]);
+
+    HelmException standalone =
+        assertThrows(
+            HelmException.class,
+            () ->
+                NativeBridge.runCleanupSafely(
+                    () -> {
+                      throw freeFailure;
+                    },
+                    null));
+    assertEquals(freeFailure, standalone);
+  }
 }

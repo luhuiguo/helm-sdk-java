@@ -34,16 +34,18 @@ import (
 )
 
 type store struct {
-	mu          sync.Mutex
-	token       string
-	gitVersion  string
-	major       string
-	minor       string
-	warningText string
-	objects     map[string]map[string]any
-	rvSeq       int64
-	uidSeq      int64
-	deployRev   map[string]int
+	mu                  sync.Mutex
+	token               string
+	gitVersion          string
+	major               string
+	minor               string
+	warningText         string
+	objects             map[string]map[string]any
+	rvSeq               int64
+	uidSeq              int64
+	deployRev           map[string]int
+	writeRequests       int64
+	dryRunWriteRequests int64
 }
 
 func (s *store) nextRV() string {
@@ -99,6 +101,26 @@ func (s *store) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.warningText != "" {
 		w.Header().Add("Warning", fmt.Sprintf("299 - %q", s.warningText))
+	}
+	if r.URL.Path == "/_test/stats" && r.Method == http.MethodGet {
+		s.mu.Lock()
+		stats := map[string]int64{
+			"writeRequests":       s.writeRequests,
+			"dryRunWriteRequests": s.dryRunWriteRequests,
+		}
+		s.mu.Unlock()
+		writeJSON(w, 200, stats)
+		return
+	}
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		s.mu.Lock()
+		if r.URL.Query().Get("dryRun") == "All" {
+			s.dryRunWriteRequests++
+		} else {
+			s.writeRequests++
+		}
+		s.mu.Unlock()
 	}
 	switch r.URL.Path {
 	case "/version":

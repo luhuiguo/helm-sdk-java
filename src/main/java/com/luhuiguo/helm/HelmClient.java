@@ -18,6 +18,7 @@ import com.luhuiguo.helm.repository.RepositoryConnection;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.concurrent.Executor;
+import java.util.function.UnaryOperator;
 
 /**
  * Thread-safe root entry point for the official Helm Go SDK via Java 22+ FFM.
@@ -56,6 +57,25 @@ public interface HelmClient {
    */
   static HelmClient load(HelmLoadOptions options) {
     return DefaultHelmClient.loadBundled(Objects.requireNonNull(options, "options"));
+  }
+
+  /**
+   * Loads the matching platform native companion library with options configured via a lambda
+   * builder operator.
+   *
+   * @param configurer options builder operator that must return the supplied builder instance
+   * @return thread-safe Helm client
+   * @throws HelmException if verification or native loading fails
+   */
+  static HelmClient load(UnaryOperator<HelmLoadOptions.Builder> configurer) {
+    Objects.requireNonNull(configurer, "configurer");
+    HelmLoadOptions.Builder builder = HelmLoadOptions.builder();
+    HelmLoadOptions.Builder updated =
+        Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+    if (updated != builder) {
+      throw new IllegalArgumentException("configurer must return the supplied builder instance");
+    }
+    return load(updated.build());
   }
 
   /**
@@ -99,8 +119,8 @@ public interface HelmClient {
   HelmCapabilities capabilities();
 
   /**
-   * Returns the offline chart client ({@code show}, {@code template}, {@code packageChart}, {@code
-   * lint}, {@code coalesceValues}, {@code validateValues}).
+   * Returns the Helm chart client ({@code show}, {@code template}, {@code packageChart}, {@code
+   * lint}, {@code coalesceValues}, {@code validateValues}, {@code createChart}).
    *
    * @return chart domain client
    */
@@ -114,6 +134,17 @@ public interface HelmClient {
    * @return server version classification and discovered API group/version/kinds
    */
   ClusterCapabilitiesResult clusterCapabilities(ClusterConnection connection);
+
+  /**
+   * Probes Kubernetes server version compatibility and discovered API resources for an explicit
+   * cluster connection with cooperative cancellation.
+   *
+   * @param connection explicit cluster connection
+   * @param cancelToken optional cooperative cancellation token
+   * @return server version classification and discovered API group/version/kinds
+   */
+  ClusterCapabilitiesResult clusterCapabilities(
+      ClusterConnection connection, CancelToken cancelToken);
 
   /**
    * Returns a release client bound to the supplied explicit cluster connection.
@@ -141,6 +172,25 @@ public interface HelmClient {
   GenerateRepositoryIndexResult generateRepositoryIndex(GenerateRepositoryIndexRequest request);
 
   /**
+   * Generates or incrementally merges a classic Helm chart repository {@code index.yaml} offline
+   * using a lambda builder operator.
+   *
+   * @param configurer index request builder operator that must return the supplied builder instance
+   * @return canonical sorted {@code index.yaml} text, SHA-256, and entry counts
+   */
+  default GenerateRepositoryIndexResult generateRepositoryIndex(
+      UnaryOperator<GenerateRepositoryIndexRequest.Builder> configurer) {
+    Objects.requireNonNull(configurer, "configurer");
+    GenerateRepositoryIndexRequest.Builder builder = GenerateRepositoryIndexRequest.builder();
+    GenerateRepositoryIndexRequest.Builder updated =
+        Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+    if (updated != builder) {
+      throw new IllegalArgumentException("configurer must return the supplied builder instance");
+    }
+    return generateRepositoryIndex(updated.build());
+  }
+
+  /**
    * Returns an OCI registry client bound to the supplied registry repository connection.
    *
    * @param connection explicit OCI registry connection
@@ -149,8 +199,8 @@ public interface HelmClient {
   OciClient oci(OciRegistryConnection connection);
 
   /**
-   * Returns the offline Helm chart dependency client ({@code list}, {@code buildLocked}, {@code
-   * update}, supporting both classic and {@code oci://} dependencies from approved local inputs).
+   * Returns the Helm chart dependency client ({@code list}, {@code buildLocked}, {@code update},
+   * supporting offline vendoring and explicit controlled-online classic/OCI dependency resolution).
    *
    * @return dependency domain client
    */

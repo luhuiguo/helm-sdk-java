@@ -121,19 +121,41 @@ def verify_linked_libraries(os_name, arch):
     if names:
         print("Linked system libraries:", ", ".join(sorted(names)))
 
+REQUIRED_FFM_REPORT = "TEST-com.luhuiguo.helm.NativeHelmIntegrationTest.xml"
+
+
+def _parse_passing_suite(report: pathlib.Path) -> int:
+    suite = ET.parse(report).getroot()
+    tests = int(suite.attrib["tests"])
+    if tests < 1 or any(int(suite.attrib.get(k, 0)) for k in ("errors", "failures", "skipped")):
+        raise RuntimeError(f"Java native test suite failed or skipped tests: {report.name}")
+    return tests
+
+
 def verify_ffm_report():
     reports_dir = ROOT / "target/surefire-reports"
-    reports = sorted(reports_dir.glob("TEST-com.luhuiguo.helm.*Native*Test.xml"))
-    if not reports:
-        raise RuntimeError("No Java native FFM Surefire reports were generated")
-    total_tests = 0
-    for report in reports:
-        suite = ET.parse(report).getroot()
-        tests = int(suite.attrib["tests"])
-        if tests < 1 or any(int(suite.attrib.get(k, 0)) for k in ("errors", "failures", "skipped")):
-            raise RuntimeError(f"Java native integration suite failed or skipped tests: {report.name}")
-        total_tests += tests
-    print(f"Verified {total_tests} real Java FFM integration test(s) across {len(reports)} report(s)")
+    integration_report = reports_dir / REQUIRED_FFM_REPORT
+    if not integration_report.is_file():
+        raise RuntimeError(f"Missing required real FFM integration report: {REQUIRED_FFM_REPORT}")
+    integration_tests = _parse_passing_suite(integration_report)
+
+    stub_reports = [
+        report
+        for report in sorted(reports_dir.glob("TEST-com.luhuiguo.helm.*Native*Test.xml"))
+        if report.name != REQUIRED_FFM_REPORT
+    ]
+    stub_tests = 0
+    for report in stub_reports:
+        stub_tests += _parse_passing_suite(report)
+
+    summary = f"Verified {integration_tests} real Java FFM integration test(s) ({REQUIRED_FFM_REPORT})"
+    if stub_reports:
+        summary += (
+            f"; verified {stub_tests} native stub/ownership test(s) separately "
+            f"across {len(stub_reports)} report(s)"
+        )
+    print(summary)
+    return integration_tests, stub_tests
 
 
 if __name__ == "__main__":

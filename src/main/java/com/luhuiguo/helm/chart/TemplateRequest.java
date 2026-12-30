@@ -10,10 +10,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /**
- * Request to render a Helm chart offline with optional values, custom simulated Kubernetes
- * capabilities, upgrade/revision simulation, CRD inclusion, and template filtering.
+ * Request to render a Helm chart (offline by default, or with read-only cluster {@code lookup} when
+ * {@link #clusterConnection()} is provided) supporting layered values, simulated Kubernetes
+ * capabilities, upgrade/revision simulation, CRD inclusion, {@code skipTests}, exact/glob {@code
+ * showOnly} filtering, and declarative {@link PostRenderer} transformations.
  */
 public final class TemplateRequest {
   private final ChartSource source;
@@ -29,6 +32,7 @@ public final class TemplateRequest {
   private final boolean strict;
   private final boolean enableDns;
   private final boolean subNotes;
+  private final boolean skipTests;
   private final List<String> showOnly;
   private final ClusterConnection clusterConnection;
   private final PostRenderer postRenderer;
@@ -51,6 +55,7 @@ public final class TemplateRequest {
     this.strict = builder.strict;
     this.enableDns = builder.enableDns;
     this.subNotes = builder.subNotes;
+    this.skipTests = builder.skipTests;
     this.showOnly = List.copyOf(builder.showOnly);
     this.clusterConnection = builder.clusterConnection;
     this.postRenderer = builder.postRenderer;
@@ -199,6 +204,15 @@ public final class TemplateRequest {
   }
 
   /**
+   * Whether Helm test hooks are excluded from rendered hooks ({@code helm template --skip-tests}).
+   *
+   * @return skipTests flag
+   */
+  public boolean skipTests() {
+    return skipTests;
+  }
+
+  /**
    * Optional read-only cluster connection enabling cluster-aware {@code lookup} template functions
    * and live cluster capability discovery.
    *
@@ -218,9 +232,10 @@ public final class TemplateRequest {
   }
 
   /**
-   * Optional list of template paths to render selectively.
+   * Optional list of exact or glob template paths to render selectively (e.g., {@code
+   * templates/workloads/*.yaml}).
    *
-   * @return immutable list of template paths
+   * @return immutable list of template paths or glob patterns
    */
   public List<String> showOnly() {
     return showOnly;
@@ -263,7 +278,8 @@ public final class TemplateRequest {
         && skipSchemaValidation == other.skipSchemaValidation
         && strict == other.strict
         && enableDns == other.enableDns
-        && subNotes == other.subNotes;
+        && subNotes == other.subNotes
+        && skipTests == other.skipTests;
   }
 
   @Override
@@ -282,6 +298,7 @@ public final class TemplateRequest {
         strict,
         enableDns,
         subNotes,
+        skipTests,
         showOnly,
         clusterConnection,
         postRenderer,
@@ -316,6 +333,7 @@ public final class TemplateRequest {
     private boolean strict;
     private boolean enableDns;
     private boolean subNotes;
+    private boolean skipTests;
     private final List<String> showOnly = new ArrayList<>();
     private ClusterConnection clusterConnection;
     private PostRenderer postRenderer;
@@ -328,7 +346,7 @@ public final class TemplateRequest {
     }
 
     /**
-     * Sets structured/layered values overrides.
+     * Replaces structured/layered values overrides.
      *
      * @param values values input
      * @return this builder
@@ -339,7 +357,28 @@ public final class TemplateRequest {
     }
 
     /**
-     * Sets values overrides from a YAML string.
+     * Incrementally modifies values overrides starting from the current {@link ValuesInput}
+     * snapshot (or an empty builder if none has been configured).
+     *
+     * @param configurer values builder operator that must return the supplied builder instance
+     * @return this builder
+     */
+    public Builder configureValues(UnaryOperator<ValuesInput.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      ValuesInput.Builder builder =
+          this.values == null ? ValuesInput.builder() : this.values.toBuilder();
+      ValuesInput.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use values(...) to replace it");
+      }
+      this.values = updated.build();
+      return this;
+    }
+
+    /**
+     * Replaces values overrides with a single YAML string.
      *
      * @param yaml YAML string
      * @return this builder
@@ -350,7 +389,7 @@ public final class TemplateRequest {
     }
 
     /**
-     * Sets values overrides from a Java map.
+     * Replaces values overrides with a Java map.
      *
      * @param map values map
      * @return this builder
@@ -460,6 +499,17 @@ public final class TemplateRequest {
     }
 
     /**
+     * Excludes Helm test hooks from rendered hook output ({@code --skip-tests}).
+     *
+     * @param skipTests skipTests flag
+     * @return this builder
+     */
+    public Builder skipTests(boolean skipTests) {
+      this.skipTests = skipTests;
+      return this;
+    }
+
+    /**
      * Supplies an optional explicit read-only cluster connection to enable {@code lookup} template
      * functions and live cluster capability discovery.
      *
@@ -472,9 +522,10 @@ public final class TemplateRequest {
     }
 
     /**
-     * Attaches an optional declarative post-renderer to transform rendered manifests.
+     * Replaces or clears ({@code null}) the optional declarative post-renderer applied to rendered
+     * manifests.
      *
-     * @param postRenderer declarative post-renderer
+     * @param postRenderer declarative post-renderer, or {@code null} to clear
      * @return this builder
      */
     public Builder postRenderer(PostRenderer postRenderer) {
@@ -483,9 +534,33 @@ public final class TemplateRequest {
     }
 
     /**
-     * Restricts rendering to a specific template path.
+     * Incrementally modifies the optional declarative post-renderer starting from the current
+     * {@link PostRenderer} snapshot (or an empty builder if none has been configured).
      *
-     * @param templatePath chart-relative template path
+     * @param configurer post-renderer builder operator that must return the supplied builder
+     *     instance
+     * @return this builder
+     */
+    public Builder configurePostRenderer(UnaryOperator<PostRenderer.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      PostRenderer.Builder builder =
+          this.postRenderer == null ? PostRenderer.builder() : this.postRenderer.toBuilder();
+      PostRenderer.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use postRenderer(...) to replace"
+                + " it");
+      }
+      this.postRenderer = updated.build();
+      return this;
+    }
+
+    /**
+     * Restricts rendering to a specific template path or glob pattern (e.g., {@code
+     * templates/sub/*.yaml}).
+     *
+     * @param templatePath chart-relative template path or glob pattern
      * @return this builder
      */
     public Builder addShowOnly(String templatePath) {

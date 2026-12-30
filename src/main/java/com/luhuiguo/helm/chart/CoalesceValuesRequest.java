@@ -18,4 +18,15 @@ public record CoalesceValuesRequest(ChartSource source, ValuesInput values) {
     Objects.requireNonNull(source, "source");
     values = values == null ? ValuesInput.empty() : values;
   }
+
+  /**
+   * Creates a coalesce values request.
+   *
+   * @param source chart source
+   * @param values caller overrides
+   * @return coalesce values request
+   */
+  public static CoalesceValuesRequest of(ChartSource source, ValuesInput values) {
+    return new CoalesceValuesRequest(source, values);
+  }
 }

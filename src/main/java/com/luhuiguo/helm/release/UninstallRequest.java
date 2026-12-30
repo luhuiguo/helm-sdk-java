@@ -4,6 +4,7 @@ package com.luhuiguo.helm.release;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /** Request to uninstall a Helm release from a Kubernetes cluster. */
 public final class UninstallRequest {
@@ -248,13 +249,36 @@ public final class UninstallRequest {
     }
 
     /**
-     * Attaches an optional compliance guardrail policy.
+     * Replaces or clears ({@code null}) the optional compliance guardrail policy.
      *
-     * @param guardrails policy
+     * @param guardrails policy, or {@code null} to clear
      * @return this builder
      */
     public Builder guardrails(GuardrailPolicy guardrails) {
       this.guardrails = guardrails;
+      return this;
+    }
+
+    /**
+     * Incrementally modifies the optional compliance guardrail policy starting from the current
+     * {@link GuardrailPolicy} snapshot (or a default builder if none has been configured).
+     *
+     * @param configurer guardrail policy builder operator that must return the supplied builder
+     *     instance
+     * @return this builder
+     */
+    public Builder configureGuardrails(UnaryOperator<GuardrailPolicy.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      GuardrailPolicy.Builder builder =
+          this.guardrails == null ? GuardrailPolicy.builder() : this.guardrails.toBuilder();
+      GuardrailPolicy.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use guardrails(...) to replace"
+                + " it");
+      }
+      this.guardrails = updated.build();
       return this;
     }
 

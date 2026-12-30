@@ -360,20 +360,22 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          (cd native && go build -mod=readonly -trimpath -o build/mockcluster.exe ./testdata/mockcluster)
           library="$PWD/native/build/linux-amd64/libhelm_sdk.so"
+          mockcluster="$PWD/native/build/mockcluster.exe"
           mvn -B -ntp -f pom.xml -Pcentral-release -Dhelm.sdk.release.ready=true -Dgpg.skip=true \
-            "-Dhelm.sdk.native.library=$library" clean verify
+            "-Dhelm.sdk.native.library=$library" "-Dhelm.sdk.mockcluster=$mockcluster" \
+            -Dhelm.sdk.require.mockcluster=true clean verify
           python3 scripts/verify-native.py ffm linux amd64
           python3 scripts/prepare-native-artifacts.py --verify-jars --release
-          (cd native && go build -mod=readonly -trimpath -o build/mockcluster.exe ./testdata/mockcluster)
           java --enable-native-access=ALL-UNNAMED \
             -cp "target/test-classes:target/helm-sdk-java-$RELEASE_VERSION.jar:target/helm-sdk-java-$RELEASE_VERSION-native-linux-amd64.jar" \
-            com.luhuiguo.helm.smoke.BundledJarSmoke native/build/mockcluster.exe
+            com.luhuiguo.helm.smoke.BundledJarSmoke "$mockcluster"
           java --module-path "target/helm-sdk-java-$RELEASE_VERSION.jar:target/helm-sdk-java-$RELEASE_VERSION-native-linux-amd64.jar" \
             --add-modules com.luhuiguo.helm,com.luhuiguo.helm.runtime.linux.amd64 \
             --enable-native-access=com.luhuiguo.helm \
             -cp target/test-classes \
-            com.luhuiguo.helm.smoke.BundledJarSmoke native/build/mockcluster.exe
+            com.luhuiguo.helm.smoke.BundledJarSmoke "$mockcluster"
       - name: Prepare isolated Maven Central settings
         shell: bash
         run: |

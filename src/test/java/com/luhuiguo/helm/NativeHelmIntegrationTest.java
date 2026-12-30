@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import com.luhuiguo.helm.chart.CoalesceValuesRequest;
 import com.luhuiguo.helm.chart.CoalesceValuesResult;
@@ -33,6 +34,7 @@ import com.luhuiguo.helm.dependency.DependencyArtifact;
 import com.luhuiguo.helm.dependency.DependencyListResult;
 import com.luhuiguo.helm.dependency.DependencyRequest;
 import com.luhuiguo.helm.dependency.DependencyResult;
+import com.luhuiguo.helm.internal.Protocol;
 import com.luhuiguo.helm.release.DiffReleaseRevisionsRequest;
 import com.luhuiguo.helm.release.DiffReleaseRevisionsResult;
 import com.luhuiguo.helm.release.GetReleaseContentRequest;
@@ -55,6 +57,7 @@ import com.luhuiguo.helm.release.ReleaseReadinessResult;
 import com.luhuiguo.helm.release.ReleaseRef;
 import com.luhuiguo.helm.release.ReleaseStatus;
 import com.luhuiguo.helm.release.ReleaseStatusResult;
+import com.luhuiguo.helm.release.ReleaseValuesMode;
 import com.luhuiguo.helm.release.RollbackPreviewRequest;
 import com.luhuiguo.helm.release.RollbackRequest;
 import com.luhuiguo.helm.release.RollbackResult;
@@ -75,14 +78,21 @@ import com.luhuiguo.helm.repository.ResolveRepositoryChartRequest;
 import com.luhuiguo.helm.repository.SearchRepositoryChartsRequest;
 import com.sun.net.httpserver.HttpServer;
 import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -91,14 +101,16 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPOutputStream;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Real Java 22+ FFM integration suite exercising the compiled native Helm Go SDK shared library.
@@ -120,7 +132,8 @@ final class NativeHelmIntegrationTest {
     HelmCapabilities caps = client.capabilities();
     assertEquals(1, caps.abiVersion());
     assertEquals("v4.3.3", caps.helmVersion());
-    assertEquals(45, caps.operations().size());
+    assertEquals(46, caps.operations().size());
+    assertTrue(caps.operations().contains("listOciReferrers"));
     assertTrue(caps.supports("coalesceValues"));
     assertTrue(caps.supports("validateValues"));
     assertTrue(caps.supports("createChart"));
@@ -384,19 +397,32 @@ final class NativeHelmIntegrationTest {
   }
 
   private static Path findMockClusterExecutable() {
+    String explicit = System.getProperty("helm.sdk.mockcluster");
+    if (explicit != null && !explicit.isBlank()) {
+      Path path = Path.of(explicit).toAbsolutePath();
+      if (!Files.isRegularFile(path)) {
+        fail("Configured -Dhelm.sdk.mockcluster does not exist: " + path);
+      }
+      return path;
+    }
     boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-    Path candidate =
-        Path.of("native", "build", windows ? "mockcluster.exe" : "mockcluster").toAbsolutePath();
-    return Files.isRegularFile(candidate) ? candidate : null;
+    List<String> names =
+        windows
+            ? List.of("mockcluster.exe", "mockcluster")
+            : List.of("mockcluster", "mockcluster.exe");
+    for (String name : names) {
+      Path candidate = Path.of("native", "build", name).toAbsolutePath();
+      if (Files.isRegularFile(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   @Test
   void exercisesFullClusterLifecycleGuardrailsAndSsaAgainstMockCluster(@TempDir Path tmp)
       throws Exception {
-    Path mockExe = findMockClusterExecutable();
-    if (mockExe == null) {
-      return; // Executed whenever native/build/mockcluster[.exe] is built
-    }
+    Path mockExe = requireOrAssumeMockCluster();
 
     Path chartDir = writeRichChart(tmp.resolve("cluster-chart"), "1.0.0");
     PackageResult pkg = client.charts().packageChart(PackageRequest.of(chartDir));
@@ -405,9 +431,9 @@ final class NativeHelmIntegrationTest {
     Process proc = new ProcessBuilder(mockExe.toString()).start();
     try (BufferedReader reader =
         new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-      JsonNode info = JsonMapper.builder().build().readTree(reader.readLine());
+      Map<String, Object> info = Protocol.decodeValuesMap(reader.readLine());
       ClusterConnection conn =
-          ClusterConnection.fromKubeconfig(info.get("kubeconfigYaml").asString()).build();
+          ClusterConnection.fromKubeconfig((String) info.get("kubeconfigYaml")).build();
 
       // 1. Cluster capabilities accepts EKS suffix v1.35.0-eks-smoke1
       ClusterCapabilitiesResult caps = client.clusterCapabilities(conn);
@@ -443,11 +469,15 @@ final class NativeHelmIntegrationTest {
           releases.install(
               InstallRequest.builder(ref, memChart)
                   .valuesYaml("message: v1\n")
+                  .fieldManager("helm-sdk-java-install")
                   .skipCrds(true)
                   .disableOpenApiValidation(true)
                   .build());
       assertEquals(1, installed.release().revision());
       assertEquals(ReleaseStatus.DEPLOYED, installed.release().status());
+      assertTrue(installed.notes().orElse("").contains("Installed demo-app in sandbox"));
+      assertFalse(installed.toString().contains("Installed demo-app in sandbox"));
+      assertTrue(installed.toString().contains("hasNotes=true"));
 
       // 4. Reads: list, history, get, values, content, status, readiness
       ReleasePage listed = releases.list(ListReleasesRequest.inNamespace("sandbox").build());
@@ -480,6 +510,7 @@ final class NativeHelmIntegrationTest {
           releases.previewUpgrade(
               UpgradePreviewRequest.builder(ref, memChart)
                   .values(ValuesInput.ofYaml("message: v2\n"))
+                  .disableOpenApiValidation(true)
                   .build());
       assertEquals(2, upgPreview.plannedRevision().orElseThrow());
 
@@ -512,6 +543,8 @@ final class NativeHelmIntegrationTest {
           releases.upgradeServerSide(ServerSideUpgradeRequest.builder(ssaPrevReq, planSha).build());
       assertEquals(3, ssaRes.release().revision());
       assertEquals(planSha, ssaRes.planSha256());
+      assertTrue(ssaRes.notes().orElse("").contains("Installed demo-app in sandbox"));
+      assertFalse(ssaRes.toString().contains("Installed demo-app in sandbox"));
 
       // 6. Rollback & Uninstall
       assertFalse(
@@ -519,7 +552,42 @@ final class NativeHelmIntegrationTest {
       RollbackResult rolled = releases.rollback(RollbackRequest.builder(ref, 1).build());
       assertEquals(4, rolled.release().revision());
 
+      ShowResult shown = client.charts().show(ShowRequest.of(memChart, ShowSection.CHART));
+      assertTrue(shown.metadata().isPresent());
+      assertEquals("demo", shown.metadata().orElseThrow().name());
+
+      // Forbidden metadata guardrail blocks rendered annotation with NOT_ATTEMPTED
+      HelmException forbiddenEx =
+          assertThrows(
+              HelmException.class,
+              () ->
+                  releases.install(
+                      InstallRequest.builder(ReleaseRef.of("sandbox", "blocked-meta"), memChart)
+                          .postRenderer(
+                              PostRenderer.builder()
+                                  .addAnnotation("argocd.argoproj.io/tracking-id", "blocked")
+                                  .build())
+                          .guardrails(
+                              GuardrailPolicy.builder()
+                                  .addForbiddenAnnotationKey("argocd.argoproj.io/*")
+                                  .build())
+                          .skipCrds(true)
+                          .disableOpenApiValidation(true)
+                          .build()));
+      assertEquals(HelmErrorCode.POLICY_VIOLATION, forbiddenEx.errorCode());
+      assertEquals(MutationOutcome.NOT_ATTEMPTED, forbiddenEx.mutationOutcome().orElseThrow());
+
       assertFalse(releases.previewUninstall(UninstallPreviewRequest.of(ref)).resources().isEmpty());
+      releases.uninstall(UninstallRequest.builder(ref).keepHistory(true).build());
+      // WS-4: upgrade(installIfMissing=true) reinstalls keepHistory UNINSTALLED release via Replace
+      var reinstalled =
+          releases.upgrade(
+              UpgradeRequest.builder(ref, memChart)
+                  .installIfMissing(true)
+                  .skipCrds(true)
+                  .disableOpenApiValidation(true)
+                  .build());
+      assertEquals(ReleaseStatus.DEPLOYED, reinstalled.release().status());
       releases.uninstall(UninstallRequest.builder(ref).build());
     } finally {
       proc.getOutputStream().close();
@@ -530,10 +598,7 @@ final class NativeHelmIntegrationTest {
   @Test
   void warnsWithoutBlockingAgainstOlderClusterAndCapturesServerWarnings(@TempDir Path tmp)
       throws Exception {
-    Path mockExe = findMockClusterExecutable();
-    if (mockExe == null) {
-      return;
-    }
+    Path mockExe = requireOrAssumeMockCluster();
 
     // Chart containing only ConfigMap + Deployment (no CRDs, no Ingress) for
     // strictApplicationProfile check.
@@ -564,9 +629,9 @@ final class NativeHelmIntegrationTest {
             .start();
     try (BufferedReader reader =
         new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-      JsonNode info = JsonMapper.builder().build().readTree(reader.readLine());
+      Map<String, Object> info = Protocol.decodeValuesMap(reader.readLine());
       ClusterConnection conn =
-          ClusterConnection.fromKubeconfig(info.get("kubeconfigYaml").asString()).build();
+          ClusterConnection.fromKubeconfig((String) info.get("kubeconfigYaml")).build();
 
       ClusterCapabilitiesResult caps = client.clusterCapabilities(conn);
       assertEquals(ClusterCompatibility.OUTSIDE_SUPPORTED_RANGE, caps.cluster().compatibility());
@@ -739,61 +804,424 @@ final class NativeHelmIntegrationTest {
     } finally {
       repo.stop(0);
     }
+  }
 
-    // 3. Impersonated cluster + online template lookup + nameTemplate + replace via real FFM
+  @Test
+  void exercisesImpersonationOnlineLookupNameTemplateAndReplaceAgainstMockCluster()
+      throws Exception {
+    Path mockExe = requireOrAssumeMockCluster();
+    CreateChartResult created =
+        client
+            .charts()
+            .createChart(
+                CreateChartRequest.builder("scaffold-svc")
+                    .version("1.0.0")
+                    .appVersion("2.0.0")
+                    .sourceDateEpochSeconds(1700000000L)
+                    .build());
+    PostRenderer pr = PostRenderer.builder().addLabel("platform.io/owner", "sdk-test").build();
+
+    Process proc = new ProcessBuilder(mockExe.toString()).start();
+    try (BufferedReader reader =
+        new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+      Map<String, Object> info = Protocol.decodeValuesMap(reader.readLine());
+      ClusterConnection impConn =
+          ClusterConnection.fromKubeconfig((String) info.get("kubeconfigYaml"))
+              .impersonation(
+                  ClusterImpersonation.builder("deployer@corp.example")
+                      .addGroup("release-admins")
+                      .build())
+              .build();
+      ReleaseClient releases = client.releases(impConn);
+      ValuesInput noSaValues = ValuesInput.builder().set("serviceAccount.create=false").build();
+      InstallResult autoInstalled =
+          releases.install(
+              InstallRequest.builderWithNameTemplate(
+                      "sandbox", "gen-rel-ffm", created.toChartSource())
+                  .values(noSaValues)
+                  .postRenderer(pr)
+                  .disableOpenApiValidation(true)
+                  .build());
+      assertEquals("gen-rel-ffm", autoInstalled.release().name());
+      ReleaseRef genRef = ReleaseRef.of("sandbox", "gen-rel-ffm");
+      ReleaseMetadataInfo meta = releases.getMetadata(GetReleaseRequest.latest(genRef));
+      assertEquals("scaffold-svc", meta.chartName());
+      assertEquals(1, meta.revision());
+      TemplateResult onlineRendered =
+          client
+              .charts()
+              .template(
+                  TemplateRequest.builder(created.toChartSource(), "gen-rel-ffm", "sandbox")
+                      .values(noSaValues)
+                      .clusterConnection(impConn)
+                      .postRenderer(pr)
+                      .build());
+      assertTrue(onlineRendered.cluster().isPresent());
+      assertTrue(onlineRendered.manifest().contains("platform.io/owner: sdk-test"));
+      releases.uninstall(UninstallRequest.builder(genRef).keepHistory(true).build());
+      InstallResult replaced =
+          releases.install(
+              InstallRequest.builder(genRef, created.toChartSource())
+                  .values(noSaValues)
+                  .replace(true)
+                  .disableOpenApiValidation(true)
+                  .build());
+      assertEquals("gen-rel-ffm", replaced.release().name());
+    } finally {
+      proc.getOutputStream().close();
+      proc.destroyForcibly();
+    }
+  }
+
+  @Test
+  void exercisesTwoArgStrvalsEscapingAndTwoMibSetFileOverRealFfm(@TempDir Path tmp)
+      throws Exception {
+    Path chartDir = writeRichChart(tmp.resolve("values-ffm"), "1.0.0");
+    ChartSource src = ChartSource.directory(chartDir);
+
+    // P2-02: two-argument set/setString must preserve commas, backslashes, braces, empty string
+    // without creating extra keys!
+    ValuesInput escapedVals =
+        ValuesInput.builder()
+            .setString("message", "hello,extra=world")
+            .setString("braces", "{a,b}\\end\\")
+            .setString("emptyStr", "")
+            .set("scalarComma", "x,injected=y")
+            .build();
+    CoalesceValuesResult escapedCoalesced =
+        client.charts().coalesceValues(new CoalesceValuesRequest(src, escapedVals));
+    assertEquals("hello,extra=world", escapedCoalesced.values().get("message"));
+    assertEquals("{a,b}\\end\\", escapedCoalesced.values().get("braces"));
+    assertEquals("", escapedCoalesced.values().get("emptyStr"));
+    assertEquals("x,injected=y", escapedCoalesced.values().get("scalarComma"));
+    assertFalse(escapedCoalesced.values().containsKey("extra"));
+    assertFalse(escapedCoalesced.values().containsKey("injected"));
+
+    // P2-03: setFile must honor the documented 2 MiB UTF-8 limit end-to-end (64 KiB, 2 MiB,
+    // multi-byte UTF-8), while rejecting 2 MiB + 1 byte!
+    String content64k = "A".repeat(65_536);
+    String content2m = "B".repeat(2 * 1024 * 1024);
+    String contentUtf8 = "中文测试🚀,key=val\\{1}\n".repeat(4096);
+    Path f64k = tmp.resolve("f64k.txt");
+    Path f2m = tmp.resolve("f2m.txt");
+    Path fUtf8 = tmp.resolve("futf8.txt");
+    Path fTooBig = tmp.resolve("ftoobig.txt");
+    Files.writeString(f64k, content64k, StandardCharsets.UTF_8);
+    Files.writeString(f2m, content2m, StandardCharsets.UTF_8);
+    Files.writeString(fUtf8, contentUtf8, StandardCharsets.UTF_8);
+    Files.writeString(fTooBig, "C".repeat(2 * 1024 * 1024 + 1), StandardCharsets.UTF_8);
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> ValuesInput.builder().setFile("tooBig", fTooBig).build());
+
+    CoalesceValuesResult fileRes =
+        client
+            .charts()
+            .coalesceValues(
+                new CoalesceValuesRequest(
+                    src,
+                    ValuesInput.builder()
+                        .setFile("blob64k", f64k)
+                        .setFile("blob2m", f2m)
+                        .setFile("blobUtf8", fUtf8)
+                        .build()));
+    assertEquals(content64k, fileRes.values().get("blob64k"));
+    assertEquals(content2m, fileRes.values().get("blob2m"));
+    assertEquals(contentUtf8, fileRes.values().get("blobUtf8"));
+  }
+
+  @Test
+  void exercisesLayeredNullDeletionHelmPrecedenceAndLegacyValuesOverRealFfm(@TempDir Path tmp)
+      throws Exception {
+    Path chartDir = tmp.resolve("values-parity-chart");
+    Files.createDirectories(chartDir.resolve("templates"));
+    Files.writeString(
+        chartDir.resolve("Chart.yaml"),
+        "apiVersion: v2\nname: demo\nversion: 1.0.0\ntype: application\n");
+    Files.writeString(
+        chartDir.resolve("values.yaml"),
+        "greeting: hello\nnested:\n  keep: default-keep\n  drop: default-drop\n");
+    Files.writeString(
+        chartDir.resolve("templates/cm.yaml"),
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}\ndata:\n  ok: \"1\"\n");
+    ChartSource src = ChartSource.directory(chartDir);
+
+    // 1. Multi-layer explicit null deletes chart defaults across JSON, YAML, Map, and nested keys
+    for (ValuesInput input :
+        List.of(
+            ValuesInput.builder()
+                .setJson("{\"greeting\":\"abc\"}")
+                .setJson("{\"greeting\":null}")
+                .build(),
+            ValuesInput.builder().addYaml("greeting: abc\n").addYaml("greeting: null\n").build(),
+            ValuesInput.builder().addYaml("greeting: null\n").build(),
+            ValuesInput.builder()
+                .addYaml("greeting: abc\n")
+                .values(java.util.Collections.singletonMap("greeting", null))
+                .build())) {
+      Map<String, Object> coalesced = client.charts().coalesceValues(src, input).values();
+      assertFalse(
+          coalesced.containsKey("greeting"),
+          "Expected explicit null to delete chart default greeting, got: " + coalesced);
+    }
+
+    Map<String, Object> nestedCoalesced =
+        client
+            .charts()
+            .coalesceValues(
+                src,
+                ValuesInput.builder()
+                    .addYaml("nested:\n  keep: kept\n  drop: temp\n")
+                    .setJson("{\"nested\":{\"drop\":null}}")
+                    .build())
+            .values();
+    @SuppressWarnings("unchecked")
+    Map<String, Object> nested = (Map<String, Object>) nestedCoalesced.get("nested");
+    assertEquals("kept", nested.get("keep"));
+    assertFalse(nested.containsKey("drop"));
+
+    // 2. Official Helm override precedence independent of Builder call order:
+    //    --set-json -> --set -> --set-string -> --set-file -> --set-literal
+    Path valFile = tmp.resolve("override.txt");
+    Files.writeString(valFile, "file", StandardCharsets.UTF_8);
+
+    assertEquals(
+        "string",
+        client
+            .charts()
+            .coalesceValues(
+                src,
+                ValuesInput.builder().setJson("{\"n\":\"json\"}").setString("n", "string").build())
+            .values()
+            .get("n"));
+    assertEquals(
+        "string",
+        client
+            .charts()
+            .coalesceValues(
+                src,
+                ValuesInput.builder().setString("n", "string").setJson("{\"n\":\"json\"}").build())
+            .values()
+            .get("n"));
+    assertEquals(
+        "set",
+        client
+            .charts()
+            .coalesceValues(
+                src, ValuesInput.builder().set("n", "set").setJson("{\"n\":\"json\"}").build())
+            .values()
+            .get("n"));
+    assertEquals(
+        "file",
+        client
+            .charts()
+            .coalesceValues(
+                src,
+                ValuesInput.builder()
+                    .setFile("n", valFile)
+                    .setString("n", "string")
+                    .set("n", "set")
+                    .setJson("{\"n\":\"json\"}")
+                    .build())
+            .values()
+            .get("n"));
+    assertEquals(
+        "literal",
+        client
+            .charts()
+            .coalesceValues(
+                src,
+                ValuesInput.builder()
+                    .setLiteral("n", "literal")
+                    .setFile("n", valFile)
+                    .setString("n", "string")
+                    .set("n", "set")
+                    .setJson("{\"n\":\"json\"}")
+                    .build())
+            .values()
+            .get("n"));
+    // Within same category, later call wins
+    assertEquals(
+        "second",
+        client
+            .charts()
+            .coalesceValues(
+                src,
+                ValuesInput.builder()
+                    .setJson("{\"n\":\"first\"}")
+                    .setJson("{\"n\":\"second\"}")
+                    .build())
+            .values()
+            .get("n"));
+
+    // 3. Legacy 0.1.0 Java types round-trip accurately through real FFM coalesceValues
+    long exactLarge = 9007199254740993L;
+    assertEquals(
+        Long.valueOf(exactLarge),
+        client
+            .charts()
+            .coalesceValues(src, ValuesInput.ofMap(Map.of("n", new AtomicLong(exactLarge))))
+            .values()
+            .get("n"));
+    assertEquals(
+        "AQID",
+        client
+            .charts()
+            .coalesceValues(src, ValuesInput.ofMap(Map.of("n", new byte[] {1, 2, 3})))
+            .values()
+            .get("n"));
+    assertEquals(
+        "ab",
+        client
+            .charts()
+            .coalesceValues(src, ValuesInput.ofMap(Map.of("n", new char[] {'a', 'b'})))
+            .values()
+            .get("n"));
+  }
+
+  private static Path requireOrAssumeMockCluster() {
     Path mockExe = findMockClusterExecutable();
-    if (mockExe != null) {
-      Process proc = new ProcessBuilder(mockExe.toString()).start();
-      try (BufferedReader reader =
-          new BufferedReader(
-              new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-        JsonNode info = JsonMapper.builder().build().readTree(reader.readLine());
-        ClusterConnection impConn =
-            ClusterConnection.fromKubeconfig(info.get("kubeconfigYaml").asString())
-                .impersonation(
-                    ClusterImpersonation.builder("deployer@corp.example")
-                        .addGroup("release-admins")
-                        .build())
-                .build();
-        ReleaseClient releases = client.releases(impConn);
-        ValuesInput noSaValues = ValuesInput.builder().set("serviceAccount.create=false").build();
-        InstallResult autoInstalled =
-            releases.install(
-                InstallRequest.builderWithNameTemplate(
-                        "sandbox", "gen-rel-ffm", created.toChartSource())
-                    .values(noSaValues)
-                    .postRenderer(pr)
-                    .disableOpenApiValidation(true)
-                    .build());
-        assertEquals("gen-rel-ffm", autoInstalled.release().name());
-        ReleaseRef genRef = ReleaseRef.of("sandbox", "gen-rel-ffm");
-        ReleaseMetadataInfo meta = releases.getMetadata(GetReleaseRequest.latest(genRef));
-        assertEquals("scaffold-svc", meta.chartName());
-        assertEquals(1, meta.revision());
-        TemplateResult onlineRendered =
-            client
-                .charts()
-                .template(
-                    TemplateRequest.builder(created.toChartSource(), "gen-rel-ffm", "sandbox")
-                        .values(noSaValues)
-                        .clusterConnection(impConn)
-                        .postRenderer(pr)
-                        .build());
-        assertTrue(onlineRendered.cluster().isPresent());
-        assertTrue(onlineRendered.manifest().contains("platform.io/owner: sdk-test"));
-        releases.uninstall(UninstallRequest.builder(genRef).keepHistory(true).build());
-        InstallResult replaced =
-            releases.install(
-                InstallRequest.builder(genRef, created.toChartSource())
-                    .values(noSaValues)
-                    .replace(true)
-                    .disableOpenApiValidation(true)
-                    .build());
-        assertEquals("gen-rel-ffm", replaced.release().name());
-      } finally {
-        proc.getOutputStream().close();
-        proc.destroyForcibly();
+    if (mockExe == null) {
+      if (Boolean.getBoolean("helm.sdk.require.mockcluster")) {
+        fail("mockcluster fixture is required when -Dhelm.sdk.require.mockcluster=true");
       }
+      Assumptions.assumeTrue(
+          false,
+          "mockcluster fixture binary not built under native/build; skipping cluster fixture test");
+    }
+    return mockExe;
+  }
+
+  private static long readMockClusterWriteRequests(
+      String serverUrl, String caCertificatePem, String bearerToken) throws Exception {
+    CertificateFactory cf = CertificateFactory.getInstance("X.509");
+    Certificate cert =
+        cf.generateCertificate(
+            new ByteArrayInputStream(caCertificatePem.getBytes(StandardCharsets.UTF_8)));
+    KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+    ks.load(null, null);
+    ks.setCertificateEntry("mockcluster-ca", cert);
+    TrustManagerFactory tmf =
+        TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    tmf.init(ks);
+    SSLContext ssl = SSLContext.getInstance("TLS");
+    ssl.init(null, tmf.getTrustManagers(), null);
+
+    HttpClient http = HttpClient.newBuilder().sslContext(ssl).build();
+    HttpRequest req =
+        HttpRequest.newBuilder(URI.create(serverUrl + "/_test/stats"))
+            .header("Authorization", "Bearer " + bearerToken)
+            .GET()
+            .build();
+    HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
+    assertEquals(
+        200, resp.statusCode(), "Expected mockcluster /_test/stats endpoint to return 200");
+    Map<String, Object> stats = Protocol.decodeValuesMap(resp.body());
+    return ((Number) stats.get("writeRequests")).longValue();
+  }
+
+  @Test
+  void exercisesOfflineErgonomicChartOverloads(@TempDir Path tmp) throws Exception {
+    Path chartDir = writeRichChart(tmp.resolve("ergo-chart"), "1.0.0");
+    PackageResult pkg =
+        client.charts().packageChart(chartDir, req -> req.sourceDateEpochSeconds(1700000000L));
+    ChartSource memChart = pkg.toChartSource();
+
+    assertEquals(
+        "demo", client.charts().show(memChart, ShowSection.CHART).metadata().orElseThrow().name());
+    assertTrue(client.charts().lint(memChart, "sandbox", req -> req.strict(false)).passed());
+
+    TemplateResult rendered =
+        client
+            .charts()
+            .template(
+                memChart,
+                "ergo-rel",
+                "sandbox",
+                req ->
+                    req.valuesYaml("message: from-yaml\n")
+                        .configureValues(v -> v.set("replicaCount", 3))
+                        .configurePostRenderer(p -> p.addLabel("ergo.example.com/layer", "kept")));
+    assertTrue(rendered.manifest().contains("message: from-yaml"));
+    assertTrue(rendered.manifest().contains("replicas: 3"));
+    assertTrue(rendered.manifest().contains("ergo.example.com/layer: kept"));
+  }
+
+  @Test
+  void exercisesMockClusterErgonomicAndGuardrailZeroWrite(@TempDir Path tmp) throws Exception {
+    Path mockExe = requireOrAssumeMockCluster();
+    Path chartDir = writeRichChart(tmp.resolve("ergo-cluster-chart"), "1.0.0");
+    PackageResult pkg =
+        client.charts().packageChart(chartDir, req -> req.sourceDateEpochSeconds(1700000000L));
+    ChartSource memChart = pkg.toChartSource();
+
+    Process proc = new ProcessBuilder(mockExe.toString()).start();
+    try (BufferedReader reader =
+        new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+      Map<String, Object> info = Protocol.decodeValuesMap(reader.readLine());
+      String serverUrl = (String) info.get("serverUrl");
+      String caPem = (String) info.get("caCertificatePem");
+      String bearerToken = (String) info.get("bearerToken");
+      ReleaseClient releases =
+          client.releases(ClusterConnection.ofKubeconfig((String) info.get("kubeconfigYaml")));
+      ReleaseRef ref = ReleaseRef.of("sandbox", "ergo-app");
+
+      // F1 real FFM proof: strictApplicationProfile + configureGuardrails(maxResources(10))
+      // rejects the chart's Ingress and produces ZERO HTTP write requests against the cluster API.
+      HelmException rejected =
+          assertThrows(
+              HelmException.class,
+              () ->
+                  releases.install(
+                      ref,
+                      memChart,
+                      req ->
+                          req.guardrails(GuardrailPolicy.strictApplicationProfile())
+                              .configureGuardrails(g -> g.maxResources(10))
+                              .skipCrds(true)
+                              .disableOpenApiValidation(true)));
+      assertEquals(HelmErrorCode.POLICY_VIOLATION, rejected.errorCode());
+      assertEquals(MutationOutcome.NOT_ATTEMPTED, rejected.mutationOutcome().orElseThrow());
+      assertEquals(0L, readMockClusterWriteRequests(serverUrl, caPem, bearerToken));
+      assertEquals(0, releases.listInNamespace("sandbox").total());
+
+      // Positive control: installing without Ingress-blocking guardrails performs real writes and
+      // preserves layered YAML + --set-string values.
+      InstallResult installed =
+          releases.install(
+              ref,
+              memChart,
+              req ->
+                  req.valuesYaml("message: v1-yaml\n")
+                      .configureValues(v -> v.setString("code", "007"))
+                      .skipCrds(true)
+                      .disableOpenApiValidation(true));
+      assertEquals(1, installed.release().revision());
+      assertTrue(readMockClusterWriteRequests(serverUrl, caPem, bearerToken) > 0L);
+      assertEquals(1, releases.listInNamespace("sandbox").total());
+      assertEquals(1, releases.get(ref).release().revision());
+      assertEquals("demo", releases.getMetadata(ref).chartName());
+      Map<String, Object> supplied = releases.getValues(ref, ReleaseValuesMode.SUPPLIED).values();
+      assertEquals("v1-yaml", supplied.get("message"));
+      assertEquals("007", supplied.get("code"));
+      assertEquals("COMPLETE", releases.status(ref).completion());
+      assertTrue(releases.readiness(ref).allReady());
+
+      releases.upgrade(
+          ref,
+          memChart,
+          req ->
+              req.valuesYaml("message: v2-yaml\n")
+                  .configureValues(v -> v.setString("code", "008"))
+                  .skipCrds(true)
+                  .disableOpenApiValidation(true));
+      assertEquals(2, releases.get(ref).release().revision());
+      releases.uninstall(ref);
+      assertEquals(0, releases.listInNamespace("sandbox").total());
+    } finally {
+      proc.getOutputStream().close();
+      proc.destroyForcibly();
     }
   }
 

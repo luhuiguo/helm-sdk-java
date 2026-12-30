@@ -3,6 +3,7 @@
 package com.luhuiguo.helm.chart;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,14 +31,18 @@ public final class PostRenderer {
 
   private PostRenderer(Builder b) {
     this.strategy = b.strategy == null ? PostRenderStrategy.COMBINED : b.strategy;
-    this.addLabels = Map.copyOf(b.addLabels);
-    this.addAnnotations = Map.copyOf(b.addAnnotations);
-    this.addPodTemplateLabels = Map.copyOf(b.addPodTemplateLabels);
-    this.addPodTemplateAnnotations = Map.copyOf(b.addPodTemplateAnnotations);
+    this.addLabels = immutableOrderedCopy(b.addLabels);
+    this.addAnnotations = immutableOrderedCopy(b.addAnnotations);
+    this.addPodTemplateLabels = immutableOrderedCopy(b.addPodTemplateLabels);
+    this.addPodTemplateAnnotations = immutableOrderedCopy(b.addPodTemplateAnnotations);
     this.imageRegistryPrefix = b.imageRegistryPrefix;
     this.imageRewrites = List.copyOf(b.imageRewrites);
     this.mergePatches = List.copyOf(b.mergePatches);
     this.jsonPatches = List.copyOf(b.jsonPatches);
+  }
+
+  private static Map<String, String> immutableOrderedCopy(Map<String, String> source) {
+    return source.isEmpty() ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(source));
   }
 
   /**
@@ -47,6 +52,16 @@ public final class PostRenderer {
    */
   public static Builder builder() {
     return new Builder();
+  }
+
+  /**
+   * Creates a mutable {@link Builder} initialized with an independent copy of this post-renderer's
+   * strategy, metadata maps, image rewrites, and patch rules in their exact order.
+   *
+   * @return pre-populated post-renderer builder
+   */
+  public Builder toBuilder() {
+    return new Builder(this);
   }
 
   /**
@@ -64,7 +79,9 @@ public final class PostRenderer {
    * @return immutable map
    */
   public Map<String, String> labels() {
-    return addLabels;
+    return addLabels.isEmpty()
+        ? Map.of()
+        : Collections.unmodifiableMap(new LinkedHashMap<>(addLabels));
   }
 
   /**
@@ -73,7 +90,9 @@ public final class PostRenderer {
    * @return immutable map
    */
   public Map<String, String> annotations() {
-    return addAnnotations;
+    return addAnnotations.isEmpty()
+        ? Map.of()
+        : Collections.unmodifiableMap(new LinkedHashMap<>(addAnnotations));
   }
 
   /**
@@ -82,7 +101,9 @@ public final class PostRenderer {
    * @return immutable map
    */
   public Map<String, String> podTemplateLabels() {
-    return addPodTemplateLabels;
+    return addPodTemplateLabels.isEmpty()
+        ? Map.of()
+        : Collections.unmodifiableMap(new LinkedHashMap<>(addPodTemplateLabels));
   }
 
   /**
@@ -91,7 +112,9 @@ public final class PostRenderer {
    * @return immutable map
    */
   public Map<String, String> podTemplateAnnotations() {
-    return addPodTemplateAnnotations;
+    return addPodTemplateAnnotations.isEmpty()
+        ? Map.of()
+        : Collections.unmodifiableMap(new LinkedHashMap<>(addPodTemplateAnnotations));
   }
 
   /**
@@ -177,6 +200,18 @@ public final class PostRenderer {
     private final List<ManifestPatchRule> jsonPatches = new ArrayList<>();
 
     private Builder() {}
+
+    private Builder(PostRenderer source) {
+      this.strategy = source.strategy;
+      this.addLabels.putAll(source.addLabels);
+      this.addAnnotations.putAll(source.addAnnotations);
+      this.addPodTemplateLabels.putAll(source.addPodTemplateLabels);
+      this.addPodTemplateAnnotations.putAll(source.addPodTemplateAnnotations);
+      this.imageRegistryPrefix = source.imageRegistryPrefix;
+      this.imageRewrites.addAll(source.imageRewrites);
+      this.mergePatches.addAll(source.mergePatches);
+      this.jsonPatches.addAll(source.jsonPatches);
+    }
 
     /**
      * Sets how Helm v4 passes hooks and templates to the post-renderer.
@@ -265,12 +300,18 @@ public final class PostRenderer {
 
     /**
      * Prepends a registry mirror prefix to container images not rewritten by an explicit rule.
+     * Passing {@code null} or a blank string disables default registry prefixing.
      *
-     * @param prefix registry prefix such as {@code mirror.corp.example/docker}
+     * @param prefix registry prefix such as {@code mirror.corp.example/docker}, or {@code
+     *     null}/blank to disable
      * @return this builder
      */
     public Builder imageRegistryPrefix(String prefix) {
-      this.imageRegistryPrefix = prefix;
+      if (prefix == null || prefix.isBlank()) {
+        this.imageRegistryPrefix = null;
+      } else {
+        this.imageRegistryPrefix = prefix.trim();
+      }
       return this;
     }
 

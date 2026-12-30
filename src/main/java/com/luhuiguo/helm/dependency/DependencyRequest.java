@@ -106,8 +106,9 @@ public final class DependencyRequest {
   }
 
   /**
-   * When {@code true}, rejects any unused artifact in {@link #artifacts()}. Defaults to {@code
-   * false} (allowing candidate artifact pools).
+   * When {@code true}, rejects any unused candidate artifact in {@link #artifacts()} (shared
+   * repository and OCI connection tables in {@link #repositories()} and {@link #ociRegistries()}
+   * remain permitted). Defaults to {@code false} (allowing candidate artifact pools).
    *
    * @return strict pins flag
    */
@@ -116,7 +117,8 @@ public final class DependencyRequest {
   }
 
   /**
-   * Optional timeout for dependency assembly.
+   * Optional timeout for dependency assembly (valid native range: {@code 1ms..300s}; empty uses the
+   * native default of 60 seconds).
    *
    * @return optional timeout
    */

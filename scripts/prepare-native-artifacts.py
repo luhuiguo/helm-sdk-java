@@ -155,8 +155,8 @@ def verify_jars(platforms: list[str], version: str, release: bool) -> None:
         names = core.namelist()
         if len(names) != len(set(names)) or any(n.startswith("META-INF/helm-sdk/native/") or n.lower().endswith((".dll", ".so", ".dylib")) for n in names):
             raise ValueError("Core JAR contains duplicate entries or native binaries")
-        if any(n.startswith(("tools/jackson/", "com/fasterxml/jackson/")) for n in names):
-            raise ValueError("Core JAR contains unrelocated Jackson classes")
+        if any(n.startswith(("tools/jackson/", "com/fasterxml/jackson/", "com/luhuiguo/helm/internal/shaded/")) for n in names):
+            raise ValueError("Core JAR contains unexpected third-party or shaded Jackson classes")
         core_mod = read_manifest_header(core, "Automatic-Module-Name")
         if core_mod != "com.luhuiguo.helm":
             raise ValueError(f"Core JAR Automatic-Module-Name mismatch: {core_mod}")

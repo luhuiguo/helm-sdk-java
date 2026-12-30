@@ -154,26 +154,30 @@ func (p *declarativePostRenderer) runDocuments(renderedManifests *bytes.Buffer, 
 		}
 		rawJSON, err := syaml.YAMLToJSON(rawYAML)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("post-renderer failed to convert manifest YAML to JSON: %w", err)
 		}
 		if bytes.Equal(bytes.TrimSpace(rawJSON), []byte("null")) {
 			continue
 		}
-		var obj map[string]any
-		if err := json.Unmarshal(rawJSON, &obj); err != nil || obj == nil {
-			continue
+		obj, err := decodeJSONObjectWithNumbers(rawJSON)
+		if err != nil {
+			return nil, fmt.Errorf("post-renderer requires YAML mapping documents: %w", err)
 		}
 		var finalYAML []byte
 		if skipHooks && hasHelmHookAnnotation(obj) {
 			finalYAML = rawYAML
 		} else {
-			transformed, err := p.transformDocument(obj)
+			transformed, changed, err := p.transformDocument(obj)
 			if err != nil {
 				return nil, err
 			}
-			finalYAML, err = syaml.Marshal(transformed)
-			if err != nil {
-				return nil, err
+			if !changed {
+				finalYAML = rawYAML
+			} else {
+				finalYAML, err = marshalJSONObjectAsYAMLPreservingNumbers(transformed)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 		if out.Len()+len(finalYAML)+8 > maxPostRenderOutput {
@@ -204,7 +208,28 @@ func hasHelmHookAnnotation(obj map[string]any) bool {
 	return ok && strings.TrimSpace(fmt.Sprint(v)) != ""
 }
 
-func (p *declarativePostRenderer) transformDocument(obj map[string]any) (map[string]any, error) {
+func decodeJSONObjectWithNumbers(data []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, errors.New("YAML document is not a mapping object")
+	}
+	return obj, nil
+}
+
+func marshalJSONObjectAsYAMLPreservingNumbers(obj map[string]any) ([]byte, error) {
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return nil, err
+	}
+	return syaml.JSONToYAML(encoded)
+}
+
+func (p *declarativePostRenderer) transformDocument(obj map[string]any) (map[string]any, bool, error) {
 	// Preserve Helm v4's internal filename annotation across user patches.
 	const helmFilenameAnn = "postrenderer.helm.sh/postrender-filename"
 	origFilename := ""
@@ -216,17 +241,24 @@ func (p *declarativePostRenderer) transformDocument(obj map[string]any) (map[str
 		}
 	}
 
+	changed := false
 	if len(p.spec.AddLabels) > 0 {
 		ensureStringMapField(ensureMapField(obj, "metadata"), "labels", p.spec.AddLabels)
+		changed = true
 	}
 	if len(p.spec.AddAnnotations) > 0 {
 		ensureStringMapField(ensureMapField(obj, "metadata"), "annotations", p.spec.AddAnnotations)
+		changed = true
 	}
 	if len(p.spec.AddPodTemplateLabels) > 0 || len(p.spec.AddPodTemplateAnnot) > 0 {
-		p.applyPodTemplateMetadata(obj)
+		if p.applyPodTemplateMetadata(obj) {
+			changed = true
+		}
 	}
 	if p.spec.ImageRegistryPrefix != "" || len(p.spec.ImageRewrites) > 0 {
-		p.rewriteImages(obj)
+		if p.rewriteImages(obj) {
+			changed = true
+		}
 	}
 
 	for _, mp := range p.compiledMerge {
@@ -235,17 +267,18 @@ func (p *declarativePostRenderer) transformDocument(obj map[string]any) (map[str
 		}
 		curJSON, err := json.Marshal(obj)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		mergedJSON, err := jsonpatch.MergePatch(curJSON, mp.raw)
 		if err != nil {
-			return nil, fmt.Errorf("post-renderer mergePatch failed: %w", err)
+			return nil, false, fmt.Errorf("post-renderer mergePatch failed: %w", err)
 		}
-		var next map[string]any
-		if err := json.Unmarshal(mergedJSON, &next); err != nil {
-			return nil, err
+		next, err := decodeJSONObjectWithNumbers(mergedJSON)
+		if err != nil {
+			return nil, false, err
 		}
 		obj = next
+		changed = true
 	}
 	for _, jp := range p.compiledJSON {
 		if !matchesPatchTarget(obj, jp.target) {
@@ -253,25 +286,26 @@ func (p *declarativePostRenderer) transformDocument(obj map[string]any) (map[str
 		}
 		curJSON, err := json.Marshal(obj)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		patchedJSON, err := jp.patch.Apply(curJSON)
 		if err != nil {
-			return nil, fmt.Errorf("post-renderer jsonPatch failed: %w", err)
+			return nil, false, fmt.Errorf("post-renderer jsonPatch failed: %w", err)
 		}
-		var next map[string]any
-		if err := json.Unmarshal(patchedJSON, &next); err != nil {
-			return nil, err
+		next, err := decodeJSONObjectWithNumbers(patchedJSON)
+		if err != nil {
+			return nil, false, err
 		}
 		obj = next
+		changed = true
 	}
 
-	if origFilename != "" {
+	if changed && origFilename != "" {
 		metaMap := ensureMapField(obj, "metadata")
 		anns := ensureMapField(metaMap, "annotations")
 		anns[helmFilenameAnn] = origFilename
 	}
-	return obj, nil
+	return obj, changed, nil
 }
 
 func matchesPatchTarget(obj map[string]any, target manifestPatchTarget) bool {
@@ -311,17 +345,21 @@ func ensureStringMapField(parent map[string]any, key string, additions map[strin
 	}
 }
 
-func (p *declarativePostRenderer) applyPodTemplateMetadata(obj map[string]any) {
+func (p *declarativePostRenderer) applyPodTemplateMetadata(obj map[string]any) bool {
 	tpl := findPodTemplateMap(obj)
 	if tpl == nil {
-		return
+		return false
 	}
+	changed := false
 	if len(p.spec.AddPodTemplateLabels) > 0 {
 		ensureStringMapField(ensureMapField(tpl, "metadata"), "labels", p.spec.AddPodTemplateLabels)
+		changed = true
 	}
 	if len(p.spec.AddPodTemplateAnnot) > 0 {
 		ensureStringMapField(ensureMapField(tpl, "metadata"), "annotations", p.spec.AddPodTemplateAnnot)
+		changed = true
 	}
+	return changed
 }
 
 func findPodTemplateMap(obj map[string]any) map[string]any {
@@ -342,7 +380,8 @@ func findPodTemplateMap(obj map[string]any) map[string]any {
 	return nil
 }
 
-func (p *declarativePostRenderer) rewriteImages(obj map[string]any) {
+func (p *declarativePostRenderer) rewriteImages(obj map[string]any) bool {
+	changed := false
 	rewritePodSpec := func(podSpec map[string]any) {
 		if podSpec == nil {
 			return
@@ -361,7 +400,11 @@ func (p *declarativePostRenderer) rewriteImages(obj map[string]any) {
 				if !ok || strings.TrimSpace(img) == "" {
 					continue
 				}
-				c["image"] = p.rewriteImageRef(img)
+				rewritten := p.rewriteImageRef(img)
+				if rewritten != img {
+					c["image"] = rewritten
+					changed = true
+				}
 			}
 		}
 	}
@@ -369,13 +412,14 @@ func (p *declarativePostRenderer) rewriteImages(obj map[string]any) {
 		if spec, ok := obj["spec"].(map[string]any); ok {
 			rewritePodSpec(spec)
 		}
-		return
+		return changed
 	}
 	if tpl := findPodTemplateMap(obj); tpl != nil {
 		if podSpec, ok := tpl["spec"].(map[string]any); ok {
 			rewritePodSpec(podSpec)
 		}
 	}
+	return changed
 }
 
 func (p *declarativePostRenderer) rewriteImageRef(img string) string {

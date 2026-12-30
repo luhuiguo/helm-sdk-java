@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /**
  * Request to install a Helm chart into a Kubernetes cluster using the official Helm v4 SDK with
@@ -24,6 +25,7 @@ public final class InstallRequest {
   private final boolean generateName;
   private final String nameTemplate;
   private final Boolean serverSideApply;
+  private final String fieldManager;
   private final boolean forceConflicts;
   private final boolean forceReplace;
   private final boolean takeOwnership;
@@ -39,6 +41,7 @@ public final class InstallRequest {
   private final String description;
   private final Map<String, String> labels;
   private final DryRunStrategy dryRunStrategy;
+  private final boolean hideSecret;
   private final PostRenderer postRenderer;
   private final GuardrailPolicy guardrails;
 
@@ -65,6 +68,7 @@ public final class InstallRequest {
     this.createNamespace = b.createNamespace;
     this.replace = b.replace;
     this.serverSideApply = b.serverSideApply;
+    this.fieldManager = b.fieldManager;
     this.forceConflicts = b.forceConflicts;
     this.forceReplace = b.forceReplace;
     this.takeOwnership = b.takeOwnership;
@@ -80,6 +84,11 @@ public final class InstallRequest {
     this.description = b.description;
     this.labels = Map.copyOf(b.labels);
     this.dryRunStrategy = b.dryRunStrategy == null ? DryRunStrategy.NONE : b.dryRunStrategy;
+    if (b.hideSecret && this.dryRunStrategy == DryRunStrategy.NONE) {
+      throw new IllegalArgumentException(
+          "hideSecret requires a dry-run strategy (CLIENT or SERVER)");
+    }
+    this.hideSecret = b.hideSecret;
     this.postRenderer = b.postRenderer;
     this.guardrails = b.guardrails;
   }
@@ -218,6 +227,15 @@ public final class InstallRequest {
   }
 
   /**
+   * Optional Server-Side Apply field manager name (defaults to {@code helm}).
+   *
+   * @return optional field manager
+   */
+  public Optional<String> fieldManager() {
+    return Optional.ofNullable(fieldManager);
+  }
+
+  /**
    * Whether to force Server-Side Apply field manager conflicts.
    *
    * @return flag
@@ -353,6 +371,16 @@ public final class InstallRequest {
   }
 
   /**
+   * Whether Kubernetes {@code Secret} objects are omitted from dry-run output ({@code
+   * --hide-secret}). Only valid when {@link #dryRunStrategy()} is not {@link DryRunStrategy#NONE}.
+   *
+   * @return hideSecret flag
+   */
+  public boolean hideSecret() {
+    return hideSecret;
+  }
+
+  /**
    * Optional declarative post-renderer applied during install rendering.
    *
    * @return optional post-renderer
@@ -388,6 +416,7 @@ public final class InstallRequest {
         && chart.equals(other.chart)
         && values.equals(other.values)
         && Objects.equals(serverSideApply, other.serverSideApply)
+        && Objects.equals(fieldManager, other.fieldManager)
         && waitStrategy == other.waitStrategy
         && Objects.equals(description, other.description)
         && labels.equals(other.labels)
@@ -410,7 +439,8 @@ public final class InstallRequest {
         && skipSchemaValidation == other.skipSchemaValidation
         && disableOpenApiValidation == other.disableOpenApiValidation
         && rollbackOnFailure == other.rollbackOnFailure
-        && waitForJobs == other.waitForJobs;
+        && waitForJobs == other.waitForJobs
+        && hideSecret == other.hideSecret;
   }
 
   @Override
@@ -425,6 +455,7 @@ public final class InstallRequest {
         values,
         createNamespace,
         serverSideApply,
+        fieldManager,
         forceConflicts,
         forceReplace,
         takeOwnership,
@@ -440,6 +471,7 @@ public final class InstallRequest {
         description,
         labels,
         dryRunStrategy,
+        hideSecret,
         postRenderer,
         guardrails);
   }
@@ -455,6 +487,7 @@ public final class InstallRequest {
     private boolean createNamespace;
     private boolean replace;
     private Boolean serverSideApply;
+    private String fieldManager;
     private boolean forceConflicts;
     private boolean forceReplace;
     private boolean takeOwnership;
@@ -470,6 +503,7 @@ public final class InstallRequest {
     private String description;
     private final Map<String, String> labels = new LinkedHashMap<>();
     private DryRunStrategy dryRunStrategy = DryRunStrategy.NONE;
+    private boolean hideSecret;
     private PostRenderer postRenderer;
     private GuardrailPolicy guardrails;
 
@@ -487,7 +521,7 @@ public final class InstallRequest {
     }
 
     /**
-     * Sets layered values overrides.
+     * Replaces layered values overrides.
      *
      * @param values values input
      * @return this builder
@@ -498,7 +532,28 @@ public final class InstallRequest {
     }
 
     /**
-     * Convenience setter for a single YAML values string.
+     * Incrementally modifies layered values overrides starting from the current {@link ValuesInput}
+     * snapshot (or an empty builder if none has been configured).
+     *
+     * @param configurer values builder operator that must return the supplied builder instance
+     * @return this builder
+     */
+    public Builder configureValues(UnaryOperator<ValuesInput.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      ValuesInput.Builder builder =
+          this.values == null ? ValuesInput.builder() : this.values.toBuilder();
+      ValuesInput.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use values(...) to replace it");
+      }
+      this.values = updated.build();
+      return this;
+    }
+
+    /**
+     * Replaces values overrides with a single YAML values string.
      *
      * @param valuesYaml YAML text
      * @return this builder
@@ -539,6 +594,17 @@ public final class InstallRequest {
      */
     public Builder serverSideApply(boolean serverSideApply) {
       this.serverSideApply = serverSideApply;
+      return this;
+    }
+
+    /**
+     * Sets the Server-Side Apply field manager identity (defaults to {@code helm}).
+     *
+     * @param fieldManager field manager string
+     * @return this builder
+     */
+    public Builder fieldManager(String fieldManager) {
+      this.fieldManager = fieldManager;
       return this;
     }
 
@@ -711,9 +777,21 @@ public final class InstallRequest {
     }
 
     /**
-     * Attaches an optional declarative post-renderer.
+     * Hides Kubernetes {@code Secret} objects in dry-run output ({@code --hide-secret}). Requires a
+     * non-{@code NONE} {@link #dryRunStrategy(DryRunStrategy)}.
      *
-     * @param postRenderer declarative post-renderer
+     * @param hideSecret hideSecret flag
+     * @return this builder
+     */
+    public Builder hideSecret(boolean hideSecret) {
+      this.hideSecret = hideSecret;
+      return this;
+    }
+
+    /**
+     * Replaces or clears ({@code null}) the optional declarative post-renderer.
+     *
+     * @param postRenderer declarative post-renderer, or {@code null} to clear
      * @return this builder
      */
     public Builder postRenderer(PostRenderer postRenderer) {
@@ -722,13 +800,59 @@ public final class InstallRequest {
     }
 
     /**
-     * Attaches an optional compliance guardrail policy.
+     * Incrementally modifies the optional declarative post-renderer starting from the current
+     * {@link PostRenderer} snapshot (or an empty builder if none has been configured).
      *
-     * @param guardrails guardrail policy
+     * @param configurer post-renderer builder operator that must return the supplied builder
+     *     instance
+     * @return this builder
+     */
+    public Builder configurePostRenderer(UnaryOperator<PostRenderer.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      PostRenderer.Builder builder =
+          this.postRenderer == null ? PostRenderer.builder() : this.postRenderer.toBuilder();
+      PostRenderer.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use postRenderer(...) to replace"
+                + " it");
+      }
+      this.postRenderer = updated.build();
+      return this;
+    }
+
+    /**
+     * Replaces or clears ({@code null}) the optional compliance guardrail policy.
+     *
+     * @param guardrails guardrail policy, or {@code null} to clear
      * @return this builder
      */
     public Builder guardrails(GuardrailPolicy guardrails) {
       this.guardrails = guardrails;
+      return this;
+    }
+
+    /**
+     * Incrementally modifies the optional compliance guardrail policy starting from the current
+     * {@link GuardrailPolicy} snapshot (or a default builder if none has been configured).
+     *
+     * @param configurer guardrail policy builder operator that must return the supplied builder
+     *     instance
+     * @return this builder
+     */
+    public Builder configureGuardrails(UnaryOperator<GuardrailPolicy.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      GuardrailPolicy.Builder builder =
+          this.guardrails == null ? GuardrailPolicy.builder() : this.guardrails.toBuilder();
+      GuardrailPolicy.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use guardrails(...) to replace"
+                + " it");
+      }
+      this.guardrails = updated.build();
       return this;
     }
 

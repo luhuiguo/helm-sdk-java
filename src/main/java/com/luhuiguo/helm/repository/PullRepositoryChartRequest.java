@@ -5,7 +5,13 @@ package com.luhuiguo.helm.repository;
 import java.util.Objects;
 import java.util.Optional;
 
-/** Request to download and verify a chart archive from a classic repository. */
+/**
+ * Request to download and verify a chart archive from a classic repository.
+ *
+ * <p>When a chart entry lists multiple mirror URLs, transport/HTTP download failures advance to the
+ * next mirror, whereas a SHA-256 digest mismatch or corrupt archive fails immediately (fail-closed)
+ * without silently falling back to another mirror.
+ */
 public final class PullRepositoryChartRequest {
   private final String chartName;
   private final String version;

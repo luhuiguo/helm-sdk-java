@@ -233,19 +233,39 @@ public final class NativeBridge implements NativeTransport {
       reqSeg.set(ValueLayout.JAVA_BYTE, requestJson.length, (byte) 0);
 
       MemorySegment responsePtr = MemorySegment.NULL;
+      Throwable primary = null;
       try {
         responsePtr = invokeCall(reqSeg, requestJson.length);
         return readResponseAndValidate(responsePtr);
+      } catch (Throwable ex) {
+        primary = ex;
+        throw ex;
       } finally {
         // Scrub sensitive credentials/keys/values from off-heap request memory before arena free.
         reqSeg.fill((byte) 0);
         if (responsePtr != null && responsePtr.address() != 0L) {
-          invokeFree(responsePtr);
+          freeResponseSafely(responsePtr, primary);
         }
       }
     } finally {
       if (cancelToken != null) {
         cancelToken.clear();
+      }
+    }
+  }
+
+  private void freeResponseSafely(MemorySegment responsePtr, Throwable primary) {
+    runCleanupSafely(() -> invokeFree(responsePtr), primary);
+  }
+
+  static void runCleanupSafely(Runnable cleanup, Throwable primary) {
+    try {
+      cleanup.run();
+    } catch (Throwable cleanupEx) {
+      if (primary != null) {
+        primary.addSuppressed(cleanupEx);
+      } else {
+        throw cleanupEx;
       }
     }
   }

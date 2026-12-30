@@ -12,6 +12,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -28,19 +30,29 @@ import (
 )
 
 const (
-	ociMetadataMaxBytes = 4 << 20
-	ociProvMaxBytes     = 1 << 20
-	ociMaxRedirects     = 5
-	defaultOCITimeoutMs = 60_000
-	maxOCITimeoutMs     = 120_000
-	dockerSchema2Media  = "application/vnd.docker.distribution.manifest.v2+json"
+	ociMetadataMaxBytes        = 4 << 20
+	ociProvMaxBytes            = 1 << 20
+	ociMaxRedirects            = 5
+	defaultOCITimeoutMs        = 60_000
+	maxOCITimeoutMs            = 120_000
+	dockerSchema2Media         = "application/vnd.docker.distribution.manifest.v2+json"
+	ociMaxAnnotationCount      = 64
+	ociMaxAnnotationKeyBytes   = 256
+	ociMaxAnnotationValueBytes = 4096
+	ociMaxAnnotationTotalBytes = 32 << 10
+	ociMaxReferrersLimit       = 1024
 )
+
+var ociTagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
 
 type ociConnectionInput struct {
 	RegistryURL        string        `json:"registryUrl"`
 	Repository         string        `json:"repository"`
 	Auth               repoAuthInput `json:"auth,omitempty"`
 	CACertificatePEM   string        `json:"caCertificatePem,omitempty"`
+	ClientCertPEM      string        `json:"clientCertificatePem,omitempty"`
+	ClientKeyPEM       string        `json:"clientKeyPem,omitempty"`
+	InsecureSkipVerify bool          `json:"insecureSkipVerify,omitempty"`
 	AuthRealm          string        `json:"authRealm,omitempty"`
 	AllowInsecureHTTP  bool          `json:"allowInsecureHttp,omitempty"`
 	AllowBlobRedirects *bool         `json:"allowBlobRedirects,omitempty"`
@@ -52,6 +64,7 @@ type ociConnectionInput struct {
 type ociSession struct {
 	repo           *remote.Repository
 	transport      *http.Transport
+	crossOriginTr  *http.Transport
 	guard          *ociRoundTripper
 	timeout        time.Duration
 	lastHTTPStatus atomic.Int32
@@ -60,6 +73,7 @@ type ociSession struct {
 
 type ociRoundTripper struct {
 	base               http.RoundTripper
+	crossOriginBase    http.RoundTripper
 	registryOrigin     string
 	authRealmOrigin    string
 	allowBlobRedirects bool
@@ -89,13 +103,26 @@ func newOCISession(conn ociConnectionInput, isWrite bool) (*ociSession, error) {
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if conn.CACertificatePEM != "" {
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: conn.InsecureSkipVerify, //nolint:gosec // explicit opt-in by caller
+	}
+	if !conn.InsecureSkipVerify && conn.CACertificatePEM != "" {
 		pool, err := parseExplicitCertPool(conn.CACertificatePEM)
 		if err != nil {
 			return nil, errors.New("invalid OCI caCertificatePem")
 		}
 		tlsCfg.RootCAs = pool
+	}
+	if conn.ClientCertPEM != "" || conn.ClientKeyPEM != "" {
+		if conn.ClientCertPEM == "" || conn.ClientKeyPEM == "" {
+			return nil, errors.New("both clientCertificatePem and clientKeyPem are required for OCI mTLS")
+		}
+		cert, err := tls.X509KeyPair([]byte(conn.ClientCertPEM), []byte(conn.ClientKeyPEM))
+		if err != nil {
+			return nil, errors.New("invalid OCI mTLS client certificate or key")
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
 	var proxyFunc func(*http.Request) (*url.URL, error)
 	if conn.ProxyURL != "" {
@@ -132,7 +159,24 @@ func newOCISession(conn ociConnectionInput, isWrite bool) (*ociSession, error) {
 	tr := &http.Transport{
 		Proxy:                  proxyFunc,
 		DialContext:            (&net.Dialer{Timeout: min(timeout, 30*time.Second), KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:      !isWrite,
 		TLSClientConfig:        tlsCfg,
+		TLSHandshakeTimeout:    min(timeout, 15*time.Second),
+		ResponseHeaderTimeout:  timeout,
+		MaxIdleConns:           8,
+		MaxIdleConnsPerHost:    8,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+	// Separate transport without client certificates so cross-origin blob
+	// redirects and cross-origin token realms never receive OCI mTLS client identity.
+	crossTLS := tlsCfg.Clone()
+	crossTLS.Certificates = nil
+	crossTLS.GetClientCertificate = nil
+	crossTr := &http.Transport{
+		Proxy:                  proxyFunc,
+		DialContext:            (&net.Dialer{Timeout: min(timeout, 30*time.Second), KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:      !isWrite,
+		TLSClientConfig:        crossTLS,
 		TLSHandshakeTimeout:    min(timeout, 15*time.Second),
 		ResponseHeaderTimeout:  timeout,
 		MaxIdleConns:           8,
@@ -141,11 +185,13 @@ func newOCISession(conn ociConnectionInput, isWrite bool) (*ociSession, error) {
 	}
 	if isWrite {
 		tr.DisableKeepAlives = true
+		crossTr.DisableKeepAlives = true
 	}
 
-	session := &ociSession{transport: tr, timeout: timeout}
+	session := &ociSession{transport: tr, crossOriginTr: crossTr, timeout: timeout}
 	guard := &ociRoundTripper{
 		base:               tr,
+		crossOriginBase:    crossTr,
 		registryOrigin:     canonicalOrigin(u),
 		authRealmOrigin:    realmOrigin,
 		allowBlobRedirects: allowRedirects,
@@ -192,6 +238,7 @@ func newOCISession(conn ociConnectionInput, isWrite bool) (*ociSession, error) {
 	r.ManifestMediaTypes = []string{spec.MediaTypeImageManifest, dockerSchema2Media}
 	r.TagListPageSize = 100
 	r.TagListMaxPages = 64
+	r.ReferrerListMaxPages = 64
 	r.MaxMetadataBytes = ociMetadataMaxBytes
 	r.SkipReferrersGC = true
 	session.repo = r
@@ -200,6 +247,9 @@ func newOCISession(conn ociConnectionInput, isWrite bool) (*ociSession, error) {
 
 func (s *ociSession) close() {
 	s.transport.CloseIdleConnections()
+	if s.crossOriginTr != nil {
+		s.crossOriginTr.CloseIdleConnections()
+	}
 }
 
 func (g *ociRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -217,13 +267,17 @@ func (g *ociRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	currentReq := req
 	for hop := 0; hop <= ociMaxRedirects; hop++ {
+		origin := canonicalOrigin(currentReq.URL)
 		if g.authRealmOrigin != "" && hop == 0 {
-			origin := canonicalOrigin(currentReq.URL)
 			if origin != g.registryOrigin && origin != g.authRealmOrigin {
 				return nil, errors.New("REGISTRY_POLICY_DENIED")
 			}
 		}
-		resp, err := g.base.RoundTrip(currentReq)
+		rt := g.crossOriginBase
+		if origin == g.registryOrigin || rt == nil {
+			rt = g.base
+		}
+		resp, err := rt.RoundTrip(currentReq)
 		if err != nil {
 			return nil, err
 		}
@@ -320,6 +374,9 @@ func handleListOCITags(ctx context.Context, raw json.RawMessage) envelope {
 	if err := strictDecode(raw, &req); err != nil {
 		return fail("INVALID_REQUEST", "Invalid listOciTags request.")
 	}
+	if req.Limit < 0 || req.Limit > 6400 {
+		return failDetails("INVALID_REQUEST", "listOciTags limit must be 0..6400.", map[string]string{"field": "limit"})
+	}
 	s, err := newOCISession(req.Connection, false)
 	if err != nil {
 		return fail("INVALID_REQUEST", err.Error())
@@ -329,7 +386,7 @@ func handleListOCITags(ctx context.Context, raw json.RawMessage) envelope {
 	tctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	limit := req.Limit
-	if limit <= 0 || limit > 6400 {
+	if limit == 0 {
 		limit = 6400
 	}
 	var tags []string
@@ -367,18 +424,19 @@ type ociResolveRequest struct {
 }
 
 type ociChartDescriptorDTO struct {
-	Reference           string `json:"reference"`
-	ManifestDigest      string `json:"manifestDigest"`
-	ConfigDigest        string `json:"configDigest"`
-	ArchiveDigest       string `json:"archiveDigest"`
-	ArchiveSHA256       string `json:"archiveSha256"`
-	ArchiveSize         int64  `json:"archiveSize"`
-	ChartName           string `json:"chartName"`
-	ChartVersion        string `json:"chartVersion"`
-	AppVersion          string `json:"appVersion,omitempty"`
-	Description         string `json:"description,omitempty"`
-	ProvenanceAvailable bool   `json:"provenanceAvailable"`
-	ProvenanceDigest    string `json:"provenanceDigest,omitempty"`
+	Reference           string            `json:"reference"`
+	ManifestDigest      string            `json:"manifestDigest"`
+	ConfigDigest        string            `json:"configDigest"`
+	ArchiveDigest       string            `json:"archiveDigest"`
+	ArchiveSHA256       string            `json:"archiveSha256"`
+	ArchiveSize         int64             `json:"archiveSize"`
+	ChartName           string            `json:"chartName"`
+	ChartVersion        string            `json:"chartVersion"`
+	AppVersion          string            `json:"appVersion,omitempty"`
+	Description         string            `json:"description,omitempty"`
+	ProvenanceAvailable bool              `json:"provenanceAvailable"`
+	ProvenanceDigest    string            `json:"provenanceDigest,omitempty"`
+	Annotations         map[string]string `json:"annotations,omitempty"`
 }
 
 type resolvedOCIArtifact struct {
@@ -502,9 +560,15 @@ func (s *ociSession) resolveArtifact(ctx context.Context, req ociResolveRequest)
 		l := manifest.Layers[i]
 		switch l.MediaType {
 		case registry.ChartLayerMediaType, registry.LegacyChartLayerMediaType:
+			if chartLayer != nil {
+				return nil, fail("MANIFEST_INVALID", "OCI manifest contains multiple Helm chart layers.")
+			}
 			cp := l
 			chartLayer = &cp
 		case registry.ProvLayerMediaType:
+			if provLayer != nil {
+				return nil, fail("MANIFEST_INVALID", "OCI manifest contains multiple Helm provenance layers.")
+			}
 			cp := l
 			provLayer = &cp
 		}
@@ -532,6 +596,7 @@ func (s *ociSession) resolveArtifact(ctx context.Context, req ociResolveRequest)
 			AppVersion:          meta.AppVersion,
 			Description:         meta.Description,
 			ProvenanceAvailable: provLayer != nil,
+			Annotations:         cloneStringMap(manifest.Annotations),
 		},
 	}
 	if provLayer != nil {
@@ -617,8 +682,14 @@ func handlePullOCI(ctx context.Context, raw json.RawMessage) envelope {
 			SHA256:   captured.ArchiveSHA,
 		},
 	}
-	// Preserve and return provenance bytes instead of discarding them!
-	if resolved.ProvLayer != nil && resolved.ProvLayer.Size > 0 && resolved.ProvLayer.Size <= ociProvMaxBytes {
+	// Fetch provenance layer consistently whenever manifest advertises one; reject oversized/invalid layers.
+	if resolved.ProvLayer != nil {
+		if resolved.ProvLayer.Size > ociProvMaxBytes {
+			return fail("INPUT_LIMIT", "OCI provenance layer exceeds 1 MiB limit.")
+		}
+		if resolved.ProvLayer.Size <= 0 {
+			return fail("MANIFEST_INVALID", "OCI provenance layer has invalid size.")
+		}
 		prc, err := s.repo.Fetch(tctx, *resolved.ProvLayer)
 		if err != nil {
 			return ociErrorEnvelope(s, err, false)
@@ -642,6 +713,113 @@ type pushOCIRequest struct {
 	Tag               string             `json:"tag,omitempty"`
 	AllowTagOverwrite bool               `json:"allowTagOverwrite,omitempty"`
 	ProvenanceBase64  string             `json:"provenanceBase64,omitempty"`
+	Annotations       map[string]string  `json:"annotations,omitempty"`
+	CreationTime      string             `json:"creationTime,omitempty"`
+}
+
+func validateOCIAnnotations(anns map[string]string) error {
+	if len(anns) == 0 {
+		return nil
+	}
+	if len(anns) > ociMaxAnnotationCount {
+		return errors.New("OCI manifest annotations exceed maximum count of 64")
+	}
+	total := 0
+	for k, v := range anns {
+		if len(k) == 0 || len(k) > ociMaxAnnotationKeyBytes || strings.TrimSpace(k) != k {
+			return errors.New("OCI manifest annotation key must be non-empty, trimmed, and <= 256 bytes")
+		}
+		for _, r := range k {
+			if r < 0x20 || r == 0x7f {
+				return errors.New("OCI manifest annotation key contains disallowed control characters")
+			}
+		}
+		if len(v) > ociMaxAnnotationValueBytes || strings.IndexByte(v, 0) >= 0 {
+			return errors.New("OCI manifest annotation value exceeds 4096 bytes or contains NUL")
+		}
+		total += len(k) + len(v)
+		if total > ociMaxAnnotationTotalBytes {
+			return errors.New("OCI manifest annotations exceed 32 KiB total byte limit")
+		}
+	}
+	return nil
+}
+
+// buildHelmOCIAnnotations follows official Helm v4 pkg/registry/chart.go derivation
+// (Chart.yaml metadata -> org.opencontainers.image.* + Chart.yaml.annotations), then
+// overlays explicit request annotations while rejecting attempts to spoof immutable
+// org.opencontainers.image.title or org.opencontainers.image.version keys.
+func buildHelmOCIAnnotations(meta *v2.Metadata, creationTime string, custom map[string]string) (map[string]string, error) {
+	if err := validateOCIAnnotations(custom); err != nil {
+		return nil, err
+	}
+	if titleOverride, ok := custom[spec.AnnotationTitle]; ok && titleOverride != meta.Name {
+		return nil, errors.New("cannot override immutable OCI annotation org.opencontainers.image.title")
+	}
+	if verOverride, ok := custom[spec.AnnotationVersion]; ok && verOverride != meta.Version {
+		return nil, errors.New("cannot override immutable OCI annotation org.opencontainers.image.version")
+	}
+	created := strings.TrimSpace(creationTime)
+	if created != "" {
+		parsed, err := time.Parse(time.RFC3339, created)
+		if err != nil {
+			return nil, errors.New("creationTime must be a valid RFC3339 timestamp")
+		}
+		created = parsed.UTC().Format(time.RFC3339)
+	} else {
+		created = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	out := map[string]string{}
+	addNonBlank := func(k, v string) {
+		if strings.TrimSpace(v) != "" {
+			out[k] = v
+		}
+	}
+	addNonBlank(spec.AnnotationDescription, meta.Description)
+	addNonBlank(spec.AnnotationTitle, meta.Name)
+	addNonBlank(spec.AnnotationVersion, meta.Version)
+	addNonBlank(spec.AnnotationURL, meta.Home)
+	addNonBlank(spec.AnnotationCreated, created)
+	if len(meta.Sources) > 0 {
+		addNonBlank(spec.AnnotationSource, meta.Sources[0])
+	}
+	if len(meta.Maintainers) > 0 {
+		var sb strings.Builder
+		for _, m := range meta.Maintainers {
+			if m == nil {
+				continue
+			}
+			if sb.Len() > 0 && (m.Name != "" || m.Email != "") {
+				sb.WriteString(", ")
+			}
+			if m.Name != "" {
+				sb.WriteString(m.Name)
+			}
+			if m.Email != "" {
+				sb.WriteString(" (")
+				sb.WriteString(m.Email)
+				sb.WriteString(")")
+			}
+		}
+		addNonBlank(spec.AnnotationAuthors, sb.String())
+	}
+	for k, v := range meta.Annotations {
+		if k == spec.AnnotationTitle || k == spec.AnnotationVersion {
+			continue
+		}
+		out[k] = v
+	}
+	for k, v := range custom {
+		if k == spec.AnnotationTitle || k == spec.AnnotationVersion {
+			continue
+		}
+		out[k] = v
+	}
+	if err := validateOCIAnnotations(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 type pushOCIResult struct {
@@ -673,10 +851,17 @@ func handlePushOCI(ctx context.Context, raw json.RawMessage) envelope {
 			return failMutation("INVALID_REQUEST", "Invalid provenanceBase64 payload.", false, 0, "", nil)
 		}
 	}
+	ociAnnotations, err := buildHelmOCIAnnotations(captured.Chart.Metadata, req.CreationTime, req.Annotations)
+	if err != nil {
+		return failMutation("INVALID_REQUEST", err.Error(), false, 0, "", map[string]string{"field": "annotations"})
+	}
 	tag := strings.TrimSpace(req.Tag)
 	if tag == "" {
 		// Helm maps '+' in semver to '_' for OCI tags.
 		tag = strings.ReplaceAll(captured.Chart.Metadata.Version, "+", "_")
+	}
+	if !ociTagPattern.MatchString(tag) {
+		return failMutation("INVALID_REQUEST", "Invalid OCI tag format.", false, 0, "", map[string]string{"field": "tag"})
 	}
 
 	s, err := newOCISession(req.Connection, true)
@@ -711,17 +896,24 @@ func handlePushOCI(ctx context.Context, raw json.RawMessage) envelope {
 		Size:      int64(len(captured.ArchiveRaw)),
 	}
 	layers := []spec.Descriptor{chartDesc}
+	var provDesc spec.Descriptor
 	if len(provBytes) > 0 {
-		layers = append(layers, spec.Descriptor{
+		provDesc = spec.Descriptor{
 			MediaType: registry.ProvLayerMediaType,
 			Digest:    digest.FromBytes(provBytes),
 			Size:      int64(len(provBytes)),
-		})
+		}
+		layers = append(layers, provDesc)
 	}
+	// Sort layers by digest for deterministic manifest encoding (matching pkg/registry/client.go).
+	slices.SortFunc(layers, func(a, b spec.Descriptor) int {
+		return strings.Compare(string(a.Digest), string(b.Digest))
+	})
 	manifest := spec.Manifest{
-		MediaType: spec.MediaTypeImageManifest,
-		Config:    cfgDesc,
-		Layers:    layers,
+		MediaType:   spec.MediaTypeImageManifest,
+		Config:      cfgDesc,
+		Layers:      layers,
+		Annotations: ociAnnotations,
 	}
 	manifest.SchemaVersion = 2
 	manifestBytes, err := json.Marshal(manifest)
@@ -742,7 +934,6 @@ func handlePushOCI(ctx context.Context, raw json.RawMessage) envelope {
 		return ociErrorEnvelope(s, err, true)
 	}
 	if len(provBytes) > 0 {
-		provDesc := layers[1]
 		if err := s.repo.Push(tctx, provDesc, bytes.NewReader(provBytes)); err != nil {
 			return ociErrorEnvelope(s, err, true)
 		}
@@ -772,29 +963,37 @@ func pullChartArchiveFromOCI(ctx context.Context, conn ociConnectionInput, chart
 	} else if _, err := semver.NewConstraint(vc); err != nil {
 		sel = ociSelectorInput{Kind: "TAG", Value: strings.ReplaceAll(vc, "+", "_")}
 	}
-	pullRaw, _ := json.Marshal(ociResolveRequest{
+	pullRaw, merr := json.Marshal(ociResolveRequest{
 		Connection: conn,
 		Selector:   sel,
 	})
+	if merr != nil {
+		return nil, nil, "", &depPullError{apiErr: &apiError{Code: "INTERNAL_ERROR", Message: "Could not encode OCI dependency request."}}
+	}
 	pullEnv := handlePullOCI(ctx, pullRaw)
 	if !pullEnv.OK {
-		msg := "OCI dependency pull failed"
-		if pullEnv.Error != nil && pullEnv.Error.Message != "" {
-			msg = pullEnv.Error.Message
+		if pullEnv.Error != nil {
+			cp := *pullEnv.Error
+			return nil, nil, "", &depPullError{apiErr: &cp}
 		}
-		return nil, nil, "", errors.New(msg)
+		return nil, nil, "", &depPullError{apiErr: &apiError{Code: "REGISTRY_UNAVAILABLE", Message: "OCI dependency pull failed"}}
 	}
-	pulled := pullEnv.Result.(pullOCIResult)
+	pulled, ok := pullEnv.Result.(pullOCIResult)
+	if !ok {
+		return nil, nil, "", &depPullError{apiErr: &apiError{Code: "INTERNAL_ERROR", Message: "Unexpected OCI pull result."}}
+	}
 	captured, err := readChartArchiveBytes(ctx, pulled.Archive.Archive, pulled.Archive.SHA256)
 	if err != nil {
-		return nil, nil, "", err
+		e := chartErrorEnvelope(err)
+		return nil, nil, "", &depPullError{apiErr: e.Error}
 	}
 	ch, err := loadChartFromCaptured(captured)
 	if err != nil {
-		return nil, nil, "", err
+		e := chartErrorEnvelope(err)
+		return nil, nil, "", &depPullError{apiErr: e.Error}
 	}
 	if chartName != "" && ch.Name() != chartName {
-		return nil, nil, "", errors.New("pulled OCI chart name does not match dependency name")
+		return nil, nil, "", &depPullError{apiErr: &apiError{Code: "DEPENDENCY_VERSION_MISMATCH", Message: "Pulled OCI chart name does not match dependency name."}}
 	}
 	return pulled.Archive.Archive, ch, pulled.Archive.SHA256, nil
 }
@@ -817,6 +1016,7 @@ type pullOCIArtifactResult struct {
 	PayloadSHA256  string            `json:"payloadSha256"`
 	Size           int64             `json:"size"`
 	Annotations    map[string]string `json:"annotations,omitempty"`
+	SubjectDigest  string            `json:"subjectDigest,omitempty"`
 }
 
 func handlePullOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
@@ -878,7 +1078,7 @@ func handlePullOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 	if artType == "" {
 		artType = manifest.Config.MediaType
 	}
-	return okEnvelope(pullOCIArtifactResult{
+	out := pullOCIArtifactResult{
 		Reference:      ref,
 		ManifestDigest: desc.Digest.String(),
 		ArtifactType:   artType,
@@ -887,27 +1087,33 @@ func handlePullOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 		PayloadSHA256:  payloadSHA,
 		Size:           int64(len(payload)),
 		Annotations:    cloneStringMap(manifest.Annotations),
-	})
+	}
+	if manifest.Subject != nil && manifest.Subject.Digest != "" {
+		out.SubjectDigest = manifest.Subject.Digest.String()
+	}
+	return okEnvelope(out)
 }
 
 type pushOCIArtifactRequest struct {
 	Connection        ociConnectionInput `json:"connection"`
-	Tag               string             `json:"tag"`
+	Tag               string             `json:"tag,omitempty"`
 	ArtifactType      string             `json:"artifactType"`
 	MediaType         string             `json:"mediaType,omitempty"`
 	PayloadBase64     string             `json:"payloadBase64"`
 	Annotations       map[string]string  `json:"annotations,omitempty"`
+	SubjectDigest     string             `json:"subjectDigest,omitempty"`
 	AllowTagOverwrite bool               `json:"allowTagOverwrite,omitempty"`
 }
 
 type pushOCIArtifactResult struct {
 	Outcome        string `json:"outcome"` // PUBLISHED
-	Tag            string `json:"tag"`
+	Tag            string `json:"tag,omitempty"`
 	ManifestDigest string `json:"manifestDigest"`
 	ArtifactType   string `json:"artifactType"`
 	MediaType      string `json:"mediaType"`
 	PayloadSHA256  string `json:"payloadSha256"`
 	Size           int64  `json:"size"`
+	SubjectDigest  string `json:"subjectDigest,omitempty"`
 }
 
 func handlePushOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
@@ -916,8 +1122,15 @@ func handlePushOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 		return failMutation("INVALID_REQUEST", "Invalid pushOciArtifact request.", false, 0, "", nil)
 	}
 	tag := strings.TrimSpace(req.Tag)
-	if tag == "" {
-		return failMutation("INVALID_REQUEST", "tag is required.", false, 0, "", map[string]string{"field": "tag"})
+	subjectDigest := strings.TrimSpace(req.SubjectDigest)
+	if tag == "" && subjectDigest == "" {
+		return failMutation("INVALID_REQUEST", "tag or subjectDigest is required.", false, 0, "", map[string]string{"field": "tag"})
+	}
+	if tag != "" && !ociTagPattern.MatchString(tag) {
+		return failMutation("INVALID_REQUEST", "Invalid OCI tag format.", false, 0, "", map[string]string{"field": "tag"})
+	}
+	if subjectDigest != "" && (!strings.HasPrefix(subjectDigest, "sha256:") || !sha256Pattern.MatchString(strings.TrimPrefix(subjectDigest, "sha256:"))) {
+		return failMutation("INVALID_REQUEST", "subjectDigest must be sha256:<64-hex>.", false, 0, "", map[string]string{"field": "subjectDigest"})
 	}
 	artType := strings.TrimSpace(req.ArtifactType)
 	if artType == "" {
@@ -926,6 +1139,9 @@ func handlePushOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 	mediaType := strings.TrimSpace(req.MediaType)
 	if mediaType == "" {
 		mediaType = artType
+	}
+	if err := validateOCIAnnotations(req.Annotations); err != nil {
+		return failMutation("INVALID_REQUEST", err.Error(), false, 0, "", map[string]string{"field": "annotations"})
 	}
 	payload, err := decodeStrictBase64(req.PayloadBase64, maxArchiveBytes)
 	if err != nil {
@@ -940,7 +1156,16 @@ func handlePushOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 	tctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
-	if !req.AllowTagOverwrite {
+	var subjectDesc *spec.Descriptor
+	if subjectDigest != "" {
+		resolvedSub, err := s.repo.Resolve(tctx, subjectDigest)
+		if err != nil {
+			return ociErrorEnvelope(s, err, true)
+		}
+		subjectDesc = &resolvedSub
+	}
+
+	if tag != "" && !req.AllowTagOverwrite {
 		if _, err := s.repo.Resolve(tctx, tag); err == nil {
 			return failMutation("CONFLICT", "Target OCI tag already exists and allowTagOverwrite is false.", false, http.StatusConflict, "", map[string]string{"tag": tag})
 		} else if !errors.Is(err, errdef.ErrNotFound) {
@@ -964,6 +1189,7 @@ func handlePushOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 		ArtifactType: artType,
 		Config:       cfgDesc,
 		Layers:       []spec.Descriptor{layerDesc},
+		Subject:      subjectDesc,
 		Annotations:  cloneStringMap(req.Annotations),
 	}
 	manifest.SchemaVersion = 2
@@ -983,8 +1209,14 @@ func handlePushOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 	if err := s.repo.Push(tctx, layerDesc, bytes.NewReader(payload)); err != nil {
 		return ociErrorEnvelope(s, err, true)
 	}
-	if err := s.repo.PushReference(tctx, manifestDesc, bytes.NewReader(manifestBytes), tag); err != nil {
-		return ociErrorEnvelope(s, err, true)
+	if tag != "" {
+		if err := s.repo.PushReference(tctx, manifestDesc, bytes.NewReader(manifestBytes), tag); err != nil {
+			return ociErrorEnvelope(s, err, true)
+		}
+	} else {
+		if err := s.repo.Push(tctx, manifestDesc, bytes.NewReader(manifestBytes)); err != nil {
+			return ociErrorEnvelope(s, err, true)
+		}
 	}
 
 	return okEnvelope(pushOCIArtifactResult{
@@ -995,5 +1227,82 @@ func handlePushOCIArtifact(ctx context.Context, raw json.RawMessage) envelope {
 		MediaType:      mediaType,
 		PayloadSHA256:  sha256Hex(payload),
 		Size:           int64(len(payload)),
+		SubjectDigest:  subjectDigest,
+	})
+}
+
+// --- listOciReferrers (OCI 1.1 Referrers API with automatic tag-schema fallback) ---
+
+type listOCIReferrersRequest struct {
+	Connection    ociConnectionInput `json:"connection"`
+	SubjectDigest string             `json:"subjectDigest"`
+	ArtifactType  string             `json:"artifactType,omitempty"`
+	Limit         int                `json:"limit,omitempty"`
+}
+
+type ociReferrerDescriptorDTO struct {
+	MediaType    string            `json:"mediaType"`
+	Digest       string            `json:"digest"`
+	Size         int64             `json:"size"`
+	ArtifactType string            `json:"artifactType,omitempty"`
+	Annotations  map[string]string `json:"annotations,omitempty"`
+}
+
+type listOCIReferrersResult struct {
+	SubjectDigest string                     `json:"subjectDigest"`
+	Referrers     []ociReferrerDescriptorDTO `json:"referrers"`
+}
+
+func handleListOCIReferrers(ctx context.Context, raw json.RawMessage) envelope {
+	var req listOCIReferrersRequest
+	if err := strictDecode(raw, &req); err != nil {
+		return fail("INVALID_REQUEST", "Invalid listOciReferrers request.")
+	}
+	subjectDigest := strings.TrimSpace(req.SubjectDigest)
+	if !strings.HasPrefix(subjectDigest, "sha256:") || !sha256Pattern.MatchString(strings.TrimPrefix(subjectDigest, "sha256:")) {
+		return failDetails("INVALID_REQUEST", "subjectDigest must be sha256:<64-hex>.", map[string]string{"field": "subjectDigest"})
+	}
+	if req.Limit < 0 || req.Limit > ociMaxReferrersLimit {
+		return failDetails("INVALID_REQUEST", "limit must be 0..1024.", map[string]string{"field": "limit"})
+	}
+	s, err := newOCISession(req.Connection, false)
+	if err != nil {
+		return fail("INVALID_REQUEST", err.Error())
+	}
+	defer s.close()
+	tctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+
+	subjectDesc, err := s.repo.Resolve(tctx, subjectDigest)
+	if err != nil {
+		return ociErrorEnvelope(s, err, false)
+	}
+	limit := req.Limit
+	if limit == 0 {
+		limit = ociMaxReferrersLimit
+	}
+	referrers := []ociReferrerDescriptorDTO{}
+	stopErr := errors.New("STOP_LIMIT")
+	err = s.repo.Referrers(tctx, subjectDesc, strings.TrimSpace(req.ArtifactType), func(page []spec.Descriptor) error {
+		for _, d := range page {
+			referrers = append(referrers, ociReferrerDescriptorDTO{
+				MediaType:    d.MediaType,
+				Digest:       d.Digest.String(),
+				Size:         d.Size,
+				ArtifactType: d.ArtifactType,
+				Annotations:  cloneStringMap(d.Annotations),
+			})
+			if len(referrers) >= limit {
+				return stopErr
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, stopErr) {
+		return ociErrorEnvelope(s, err, false)
+	}
+	return okEnvelope(listOCIReferrersResult{
+		SubjectDigest: subjectDigest,
+		Referrers:     referrers,
 	})
 }

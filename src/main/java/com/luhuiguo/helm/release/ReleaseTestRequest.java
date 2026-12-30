@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /** Request to execute stored Helm release test hooks ({@code helm test}). */
 public final class ReleaseTestRequest {
@@ -128,13 +129,36 @@ public final class ReleaseTestRequest {
     }
 
     /**
-     * Attaches an optional guardrail policy.
+     * Replaces or clears ({@code null}) the optional guardrail policy.
      *
-     * @param guardrails policy
+     * @param guardrails policy, or {@code null} to clear
      * @return this builder
      */
     public Builder guardrails(GuardrailPolicy guardrails) {
       this.guardrails = guardrails;
+      return this;
+    }
+
+    /**
+     * Incrementally modifies the optional guardrail policy starting from the current {@link
+     * GuardrailPolicy} snapshot (or a default builder if none has been configured).
+     *
+     * @param configurer guardrail policy builder operator that must return the supplied builder
+     *     instance
+     * @return this builder
+     */
+    public Builder configureGuardrails(UnaryOperator<GuardrailPolicy.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      GuardrailPolicy.Builder builder =
+          this.guardrails == null ? GuardrailPolicy.builder() : this.guardrails.toBuilder();
+      GuardrailPolicy.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use guardrails(...) to replace"
+                + " it");
+      }
+      this.guardrails = updated.build();
       return this;
     }
 

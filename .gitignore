@@ -3,6 +3,7 @@
 /native/dist/
 /.idea/
 /.local-docs/
+/.qoder/
 *.iml
 /.env
 /.secrets/

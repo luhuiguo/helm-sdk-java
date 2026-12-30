@@ -197,7 +197,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $library = (Resolve-Path -LiteralPath $env:NATIVE_FILE).Path
-          mvn -B -ntp clean verify -Pnative-local "-Dhelm.sdk.native.platform=$env:NATIVE_PLATFORM" "-Dhelm.sdk.native.library=$library"
+          $mockcluster = (Resolve-Path -LiteralPath 'native/build/mockcluster.exe').Path
+          mvn -B -ntp clean verify -Pnative-local "-Dhelm.sdk.native.platform=$env:NATIVE_PLATFORM" "-Dhelm.sdk.native.library=$library" "-Dhelm.sdk.mockcluster=$mockcluster" "-Dhelm.sdk.require.mockcluster=true"
           if ($LASTEXITCODE -ne 0) { throw 'Java verification, package, or tests failed.' }
           python scripts/verify-native.py ffm "${{ matrix.os }}" "${{ matrix.arch }}"
           if ($LASTEXITCODE -ne 0) { throw 'Real Java FFM tests did not execute.' }

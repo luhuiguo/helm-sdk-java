@@ -18,6 +18,9 @@ import java.util.OptionalInt;
  * policies.
  */
 public final class GuardrailPolicy {
+  private static final int MAX_METADATA_KEY_PATTERNS = 128;
+  private static final int MAX_METADATA_KEY_LENGTH = 256;
+
   private final boolean requireSupportedKubeVersion;
   private final List<String> allowedKinds;
   private final int maxResources;
@@ -30,6 +33,8 @@ public final class GuardrailPolicy {
   private final String expectedManifestSha256;
   private final String expectedTargetManifestSha256;
   private final boolean requireHelmOwnership;
+  private final List<String> forbiddenAnnotationKeys;
+  private final List<String> forbiddenLabelKeys;
 
   private GuardrailPolicy(Builder b) {
     this.requireSupportedKubeVersion = b.requireSupportedKubeVersion;
@@ -47,9 +52,68 @@ public final class GuardrailPolicy {
     this.testHookPolicy = b.testHookPolicy;
     this.disallowCrds = b.disallowCrds;
     this.expectedLatestRevision = b.expectedLatestRevision;
-    this.expectedManifestSha256 = b.expectedManifestSha256;
-    this.expectedTargetManifestSha256 = b.expectedTargetManifestSha256;
+    this.expectedManifestSha256 =
+        validateOptionalSha256(b.expectedManifestSha256, "expectedManifestSha256");
+    this.expectedTargetManifestSha256 =
+        validateOptionalSha256(b.expectedTargetManifestSha256, "expectedTargetManifestSha256");
     this.requireHelmOwnership = b.requireHelmOwnership;
+    this.forbiddenAnnotationKeys =
+        List.copyOf(validateMetadataPatterns(b.forbiddenAnnotationKeys, "forbiddenAnnotationKeys"));
+    this.forbiddenLabelKeys =
+        List.copyOf(validateMetadataPatterns(b.forbiddenLabelKeys, "forbiddenLabelKeys"));
+  }
+
+  private static String validateOptionalSha256(String raw, String field) {
+    if (raw == null) {
+      return null;
+    }
+    if (raw.length() != 64) {
+      throw new IllegalArgumentException(field + " must be a lowercase 64-char SHA-256 hex string");
+    }
+    for (int i = 0; i < 64; i++) {
+      char c = raw.charAt(i);
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+        throw new IllegalArgumentException(
+            field + " must be a lowercase 64-char SHA-256 hex string");
+      }
+    }
+    return raw;
+  }
+
+  private static List<String> validateMetadataPatterns(List<String> raw, String field) {
+    if (raw.isEmpty()) {
+      return List.of();
+    }
+    if (raw.size() > MAX_METADATA_KEY_PATTERNS) {
+      throw new IllegalArgumentException(
+          field + " must not exceed " + MAX_METADATA_KEY_PATTERNS + " patterns");
+    }
+    List<String> out = new ArrayList<>(raw.size());
+    for (String entry : raw) {
+      out.add(validateMetadataPattern(entry, field));
+    }
+    return List.copyOf(out);
+  }
+
+  private static String validateMetadataPattern(String entry, String field) {
+    String trimmed = Objects.requireNonNull(entry, field + " element").trim();
+    if (trimmed.isEmpty() || trimmed.length() > MAX_METADATA_KEY_LENGTH) {
+      throw new IllegalArgumentException(field + " pattern must be 1..256 characters");
+    }
+    for (int i = 0; i < trimmed.length(); i++) {
+      char c = trimmed.charAt(i);
+      if (c < 0x20 || c == 0x7F) {
+        throw new IllegalArgumentException(field + " pattern must not contain control characters");
+      }
+    }
+    int star = trimmed.indexOf('*');
+    if (star >= 0) {
+      if (!trimmed.endsWith("/*") || trimmed.length() < 3 || star != trimmed.length() - 1) {
+        throw new IllegalArgumentException(
+            field + " wildcard patterns must be of the form '<prefix>/*' (got '" + trimmed + "')");
+      }
+    }
+    return trimmed;
   }
 
   /**
@@ -59,6 +123,16 @@ public final class GuardrailPolicy {
    */
   public static Builder builder() {
     return new Builder();
+  }
+
+  /**
+   * Creates a mutable {@link Builder} initialized with an independent copy of this policy's fields
+   * and rule order.
+   *
+   * @return pre-populated guardrail policy builder
+   */
+  public Builder toBuilder() {
+    return new Builder(this);
   }
 
   /**
@@ -206,6 +280,26 @@ public final class GuardrailPolicy {
     return requireHelmOwnership;
   }
 
+  /**
+   * Optional list of forbidden Kubernetes annotation key patterns (exact key or trailing {@code
+   * prefix/*} wildcard) rejected on both rendered manifests and existing live cluster objects.
+   *
+   * @return immutable list of forbidden annotation key patterns
+   */
+  public List<String> forbiddenAnnotationKeys() {
+    return forbiddenAnnotationKeys;
+  }
+
+  /**
+   * Optional list of forbidden Kubernetes label key patterns (exact key or trailing {@code
+   * prefix/*} wildcard) rejected on both rendered manifests and existing live cluster objects.
+   *
+   * @return immutable list of forbidden label key patterns
+   */
+  public List<String> forbiddenLabelKeys() {
+    return forbiddenLabelKeys;
+  }
+
   @Override
   public boolean equals(Object obj) {
     if (this == obj) {
@@ -225,7 +319,9 @@ public final class GuardrailPolicy {
         && allowedKinds.equals(other.allowedKinds)
         && testHookPolicy == other.testHookPolicy
         && Objects.equals(expectedManifestSha256, other.expectedManifestSha256)
-        && Objects.equals(expectedTargetManifestSha256, other.expectedTargetManifestSha256);
+        && Objects.equals(expectedTargetManifestSha256, other.expectedTargetManifestSha256)
+        && forbiddenAnnotationKeys.equals(other.forbiddenAnnotationKeys)
+        && forbiddenLabelKeys.equals(other.forbiddenLabelKeys);
   }
 
   @Override
@@ -242,7 +338,9 @@ public final class GuardrailPolicy {
         expectedLatestRevision,
         expectedManifestSha256,
         expectedTargetManifestSha256,
-        requireHelmOwnership);
+        requireHelmOwnership,
+        forbiddenAnnotationKeys,
+        forbiddenLabelKeys);
   }
 
   /** Fluent builder for {@link GuardrailPolicy}. */
@@ -259,8 +357,27 @@ public final class GuardrailPolicy {
     private String expectedManifestSha256;
     private String expectedTargetManifestSha256;
     private boolean requireHelmOwnership;
+    private final List<String> forbiddenAnnotationKeys = new ArrayList<>();
+    private final List<String> forbiddenLabelKeys = new ArrayList<>();
 
     private Builder() {}
+
+    private Builder(GuardrailPolicy source) {
+      this.requireSupportedKubeVersion = source.requireSupportedKubeVersion;
+      this.allowedKinds.addAll(source.allowedKinds);
+      this.maxResources = source.maxResources;
+      this.requireSameResourceSet = source.requireSameResourceSet;
+      this.disallowExternalServiceExposure = source.disallowExternalServiceExposure;
+      this.disallowHooks = source.disallowHooks;
+      this.testHookPolicy = source.testHookPolicy;
+      this.disallowCrds = source.disallowCrds;
+      this.expectedLatestRevision = source.expectedLatestRevision;
+      this.expectedManifestSha256 = source.expectedManifestSha256;
+      this.expectedTargetManifestSha256 = source.expectedTargetManifestSha256;
+      this.requireHelmOwnership = source.requireHelmOwnership;
+      this.forbiddenAnnotationKeys.addAll(source.forbiddenAnnotationKeys);
+      this.forbiddenLabelKeys.addAll(source.forbiddenLabelKeys);
+    }
 
     /**
      * Requires the cluster Kubernetes version to be in Helm 4.3.x's supported 1.34-1.37 window.
@@ -396,6 +513,63 @@ public final class GuardrailPolicy {
      */
     public Builder requireHelmOwnership(boolean require) {
       this.requireHelmOwnership = require;
+      return this;
+    }
+
+    /**
+     * Replaces forbidden Kubernetes annotation key patterns (exact keys or trailing {@code
+     * prefix/*} wildcards).
+     *
+     * @param patterns forbidden annotation key patterns
+     * @return this builder
+     */
+    public Builder forbiddenAnnotationKeys(Collection<String> patterns) {
+      this.forbiddenAnnotationKeys.clear();
+      if (patterns != null) {
+        for (String p : patterns) {
+          this.forbiddenAnnotationKeys.add(Objects.requireNonNull(p, "pattern"));
+        }
+      }
+      return this;
+    }
+
+    /**
+     * Adds one forbidden Kubernetes annotation key pattern (exact key or trailing {@code
+     * prefix/*}).
+     *
+     * @param pattern forbidden annotation key pattern
+     * @return this builder
+     */
+    public Builder addForbiddenAnnotationKey(String pattern) {
+      this.forbiddenAnnotationKeys.add(Objects.requireNonNull(pattern, "pattern"));
+      return this;
+    }
+
+    /**
+     * Replaces forbidden Kubernetes label key patterns (exact keys or trailing {@code prefix/*}
+     * wildcards).
+     *
+     * @param patterns forbidden label key patterns
+     * @return this builder
+     */
+    public Builder forbiddenLabelKeys(Collection<String> patterns) {
+      this.forbiddenLabelKeys.clear();
+      if (patterns != null) {
+        for (String p : patterns) {
+          this.forbiddenLabelKeys.add(Objects.requireNonNull(p, "pattern"));
+        }
+      }
+      return this;
+    }
+
+    /**
+     * Adds one forbidden Kubernetes label key pattern (exact key or trailing {@code prefix/*}).
+     *
+     * @param pattern forbidden label key pattern
+     * @return this builder
+     */
+    public Builder addForbiddenLabelKey(String pattern) {
+      this.forbiddenLabelKeys.add(Objects.requireNonNull(pattern, "pattern"));
       return this;
     }
 

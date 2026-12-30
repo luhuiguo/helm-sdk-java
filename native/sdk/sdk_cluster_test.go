@@ -21,13 +21,18 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
+	"helm.sh/helm/v4/pkg/storage/driver"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/version"
 	syaml "sigs.k8s.io/yaml"
@@ -42,27 +47,29 @@ import (
 // - Standard Kubernetes defaults (ConfigMap volume defaultMode, livenessProbe defaults),
 // - Server-Side Apply (application/apply-patch+yaml) & ?dryRun=All!
 type mockK8sServer struct {
-	mu                    sync.Mutex
-	server                *httptest.Server
-	caPEM                 string
-	clientCertPEM         string
-	clientKeyPEM          string
-	token                 string
-	pathPrefix            string
-	gitVersion            string
-	major                 string
-	minor                 string
-	warningHeaders        []string
-	lastImpersonateUser   string
-	lastImpersonateUID    string
-	lastImpersonateGroups []string
-	lastImpersonateExtra  string
-	objects               map[string]map[string]any // key: "<gvrKey>/<ns>/<name>"
-	rvSeq                 int64
-	uidSeq                int64
-	deployRev             map[string]int
-	failNextWrite         bool
-	stallRequests         chan struct{}
+	mu                           sync.Mutex
+	server                       *httptest.Server
+	caPEM                        string
+	clientCertPEM                string
+	clientKeyPEM                 string
+	token                        string
+	pathPrefix                   string
+	gitVersion                   string
+	major                        string
+	minor                        string
+	warningHeaders               []string
+	lastImpersonateUser          string
+	lastImpersonateUID           string
+	lastImpersonateGroups        []string
+	lastImpersonateExtra         string
+	objects                      map[string]map[string]any // key: "<gvrKey>/<ns>/<name>"
+	rvSeq                        int64
+	uidSeq                       int64
+	deployRev                    map[string]int
+	failNextWrite                bool
+	failFirstPersistentPatchKind string
+	openAPIHits                  int
+	stallRequests                chan struct{}
 }
 
 func startMockK8s(t *testing.T, gitVersion, major, minor, pathPrefix string) *mockK8sServer {
@@ -246,6 +253,14 @@ func (m *mockK8sServer) serve(w http.ResponseWriter, r *http.Request) {
 		p = strings.TrimPrefix(p, m.pathPrefix)
 	}
 
+	if strings.HasPrefix(p, "/openapi") {
+		m.mu.Lock()
+		m.openAPIHits++
+		m.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+
 	switch p {
 	case "/version":
 		writeJSON(w, 200, version.Info{Major: m.major, Minor: m.minor, GitVersion: m.gitVersion})
@@ -270,6 +285,7 @@ func (m *mockK8sServer) serve(w http.ResponseWriter, r *http.Request) {
 				{Name: "secrets", Namespaced: true, Kind: "Secret", Verbs: metav1.Verbs{"get", "list", "create", "update", "patch", "delete"}},
 				{Name: "configmaps", Namespaced: true, Kind: "ConfigMap", Verbs: metav1.Verbs{"get", "list", "create", "update", "patch", "delete"}},
 				{Name: "services", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "create", "update", "patch", "delete"}},
+				{Name: "pods", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list", "create", "update", "patch", "delete"}},
 				{Name: "namespaces", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "create"}},
 			},
 		})
@@ -344,7 +360,7 @@ func (m *mockK8sServer) handleResource(w http.ResponseWriter, r *http.Request, p
 
 	kindByRes := map[string]string{
 		"secrets": "Secret", "configmaps": "ConfigMap", "services": "Service",
-		"deployments": "Deployment", "ingresses": "Ingress",
+		"pods": "Pod", "deployments": "Deployment", "ingresses": "Ingress",
 	}
 	kind := kindByRes[res]
 	keyPrefix := apiVersion + "/" + res + "/" + ns + "/"
@@ -440,6 +456,17 @@ func (m *mockK8sServer) handleResource(w http.ResponseWriter, r *http.Request, p
 		writeJSON(w, 200, obj)
 
 	case http.MethodPatch:
+		if !dryRun && m.failFirstPersistentPatchKind != "" && kind == m.failFirstPersistentPatchKind {
+			m.failFirstPersistentPatchKind = ""
+			writeJSON(w, http.StatusUnprocessableEntity, metav1.Status{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+				Status:   metav1.StatusFailure,
+				Reason:   metav1.StatusReasonInvalid,
+				Message:  "injected persistent PATCH 422 failure",
+				Code:     http.StatusUnprocessableEntity,
+			})
+			return
+		}
 		raw, _ := io.ReadAll(r.Body)
 		if converted, err := syaml.YAMLToJSON(raw); err == nil {
 			raw = converted
@@ -719,11 +746,12 @@ spec:
 	// 5. SSA admission preview -> bump Deployment resourceVersion via benign status update ->
 	//    upgradeServerSide MUST STILL SUCCEED (pinned by generation, NOT volatile RV)!
 	ssaPrev := dispatchJSON(t, "previewServerSideUpgrade", map[string]any{
-		"connection":   srv.bearerConn(),
-		"release":      map[string]any{"namespace": "prod", "name": "shop"},
-		"chart":        map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartV2WithIngress},
-		"values":       map[string]any{"values": map[string]any{"image": "nginx:1.27", "replicas": 4}},
-		"fieldManager": "my-platform",
+		"connection":               srv.bearerConn(),
+		"release":                  map[string]any{"namespace": "prod", "name": "shop"},
+		"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartV2WithIngress},
+		"values":                   map[string]any{"values": map[string]any{"image": "nginx:1.27", "replicas": 4}},
+		"fieldManager":             "my-platform",
+		"disableOpenApiValidation": true,
 	})
 	if ssaPrev["ok"] != true {
 		t.Fatalf("previewServerSideUpgrade failed: %v", ssaPrev)
@@ -938,5 +966,827 @@ func TestClusterVersionWarningsNonBlockingAndApiServerWarnings(t *testing.T) {
 	gErr := gatedResp["error"].(map[string]any)
 	if gErr["code"] != "INCOMPATIBLE_KUBERNETES_VERSION" || gErr["mutationOutcome"] != "NOT_ATTEMPTED" {
 		t.Fatalf("expected INCOMPATIBLE_KUBERNETES_VERSION + NOT_ATTEMPTED, got: %v", gErr)
+	}
+}
+
+func TestReleaseOwnershipImpersonationAndSsaPlanLifecycle(t *testing.T) {
+	s := startMockK8s(t, "v1.34.1-eks-5e0fdde", "1", "34", "")
+	var manager atomic.Value
+	var denyRead atomic.Bool
+	observer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && r.URL.Query().Get("dryRun") == "" && strings.Contains(r.Header.Get("Content-Type"), "apply-patch") {
+			manager.Store(r.URL.Query().Get("fieldManager"))
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/secrets") && denyRead.CompareAndSwap(true, false) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		s.serve(w, r)
+	}))
+	defer observer.Close()
+	conn := s.bearerConn()
+	conn["serverUrl"] = observer.URL
+	conn["caCertificatePem"] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: observer.Certificate().Raw}))
+	chart := func(v, extra string) map[string]any {
+		return map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": buildInMemoryChart(t, v, extra)}
+	}
+	req := func(name, extra string) map[string]any {
+		return map[string]any{
+			"connection":               conn,
+			"release":                  map[string]any{"namespace": "prod", "name": name},
+			"chart":                    chart("1.0.0", extra),
+			"disableOpenApiValidation": true,
+			"serverSideApply":          true,
+		}
+	}
+	run := func(t *testing.T, op string, r map[string]any) map[string]any {
+		t.Helper()
+		resp := dispatchJSON(t, op, r)
+		if resp["ok"] != true {
+			t.Fatalf("%s unexpected error: %v", op, resp["error"])
+		}
+		return resp["result"].(map[string]any)
+	}
+	hook := `---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: test-hook
+  annotations:
+    helm.sh/hook: test
+`
+
+	t.Run("GuardedInstallClusterCapabilities", func(t *testing.T) {
+		r := req("guard", `{{ if contains "eks" .Capabilities.KubeVersion.Version }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: extra
+{{ end }}
+`)
+		r["guardrails"] = map[string]any{"maxResources": 2}
+		out := dispatchJSON(t, "install", r)
+		if out["ok"] == true {
+			t.Fatalf("expected POLICY_VIOLATION when live EKS capabilities render 3 resources, got: %v", out["result"])
+		}
+		errObj := out["error"].(map[string]any)
+		if errObj["code"] != "POLICY_VIOLATION" || errObj["mutationOutcome"] != "NOT_ATTEMPTED" {
+			t.Fatalf("unexpected error: %v", errObj)
+		}
+	})
+
+	t.Run("DiagnosticNoValueLeak", func(t *testing.T) {
+		r := req("diag", "{{ fail .Values.marker }}\n")
+		r["values"] = map[string]any{"values": map[string]any{"marker": "SYNTHETIC_MARKER_123"}}
+		r["guardrails"] = map[string]any{"maxResources": 2}
+		out := dispatchJSON(t, "install", r)
+		if out["ok"] == true {
+			t.Fatal("expected template error")
+		}
+		if strings.Contains(fmt.Sprint(out["error"]), "SYNTHETIC_MARKER_123") {
+			t.Fatalf("value marker leaked into returned error: %v", out["error"])
+		}
+	})
+
+	t.Run("RejectHooksAndDisallowHooks", func(t *testing.T) {
+		for _, guard := range []map[string]any{
+			{"testHookPolicy": "REJECT"},
+			{"disallowHooks": true},
+		} {
+			r := req("hooks-install", hook)
+			r["guardrails"] = guard
+			out := dispatchJSON(t, "install", r)
+			if out["ok"] == true {
+				t.Fatalf("install accepted hook despite %v", guard)
+			}
+			errObj := out["error"].(map[string]any)
+			if errObj["code"] != "POLICY_VIOLATION" || errObj["mutationOutcome"] != "NOT_ATTEMPTED" {
+				t.Fatalf("unexpected error for %v: %v", guard, errObj)
+			}
+		}
+
+		// Invalid testHookPolicy must also be rejected.
+		bad := req("hooks-invalid", "")
+		bad["guardrails"] = map[string]any{"testHookPolicy": "UNKNOWN_POLICY"}
+		out := dispatchJSON(t, "install", bad)
+		if out["ok"] == true || out["error"].(map[string]any)["code"] != "POLICY_VIOLATION" {
+			t.Fatalf("expected POLICY_VIOLATION for unknown testHookPolicy, got: %v", out)
+		}
+
+		// previewInstall must enforce REJECT too.
+		prev := map[string]any{
+			"mode":       "OFFLINE_RENDER",
+			"release":    map[string]any{"namespace": "prod", "name": "hooks-preview"},
+			"chart":      chart("1.0.0", hook),
+			"guardrails": map[string]any{"testHookPolicy": "REJECT"},
+		}
+		prevOut := dispatchJSON(t, "previewInstall", prev)
+		if prevOut["ok"] == true || prevOut["error"].(map[string]any)["code"] != "POLICY_VIOLATION" {
+			t.Fatalf("previewInstall accepted hook despite REJECT: %v", prevOut)
+		}
+	})
+
+	t.Run("OwnershipEnforcedOnUpgrade", func(t *testing.T) {
+		run(t, "install", req("owner", ""))
+		s.mu.Lock()
+		meta := s.objects["v1/configmaps/prod/owner-cfg"]["metadata"].(map[string]any)
+		delete(meta, "labels")
+		delete(meta, "annotations")
+		s.mu.Unlock()
+		r := req("owner", "")
+		r["chart"] = chart("2.0.0", "")
+		r["serverSideApply"] = "TRUE"
+		r["guardrails"] = map[string]any{"requireHelmOwnership": true}
+		out := dispatchJSON(t, "upgrade", r)
+		s.mu.Lock()
+		version := s.objects["v1/configmaps/prod/owner-cfg"]["data"].(map[string]any)["ver"]
+		s.mu.Unlock()
+		if out["ok"] == true || out["error"].(map[string]any)["code"] != "POLICY_VIOLATION" || version != "1.0.0" {
+			t.Fatalf("expected POLICY_VIOLATION preserving version 1.0.0, got ok=%v version=%v err=%v", out["ok"], version, out["error"])
+		}
+
+		// Combining requireHelmOwnership with takeOwnership must be rejected.
+		r["takeOwnership"] = true
+		conflictOut := dispatchJSON(t, "upgrade", r)
+		if conflictOut["ok"] == true || conflictOut["error"].(map[string]any)["code"] != "POLICY_VIOLATION" {
+			t.Fatalf("expected POLICY_VIOLATION for requireHelmOwnership + takeOwnership, got: %v", conflictOut)
+		}
+	})
+
+	t.Run("InstallIfMissingOnlyOnNotFound", func(t *testing.T) {
+		r := req("absent-denied", "")
+		r["serverSideApply"] = "TRUE"
+		r["installIfMissing"] = true
+		denyRead.Store(true)
+		out := dispatchJSON(t, "upgrade", r)
+		if denyRead.Load() {
+			t.Fatal("fixture did not intercept storage read")
+		}
+		if out["ok"] == true {
+			t.Fatal("installed after 403 on initial release lookup")
+		}
+		if out["error"].(map[string]any)["code"] != "CLUSTER_FORBIDDEN" {
+			t.Fatalf("expected CLUSTER_FORBIDDEN, got: %v", out["error"])
+		}
+
+		// When the release genuinely does not exist, installIfMissing must succeed.
+		okReq := req("absent-ok", "")
+		okReq["serverSideApply"] = "TRUE"
+		okReq["installIfMissing"] = true
+		okRes := run(t, "upgrade", okReq)
+		if int(okRes["release"].(map[string]any)["revision"].(float64)) != 1 {
+			t.Fatalf("expected revision 1 for installIfMissing, got: %v", okRes["release"])
+		}
+	})
+
+	t.Run("NewResourcePlanStableAndStaleOnCreate", func(t *testing.T) {
+		run(t, "install", req("plan", ""))
+		p := req("plan", "")
+		delete(p, "serverSideApply")
+		p["chart"] = chart("2.0.0", "---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: planned-new\n")
+		a := run(t, "previewServerSideUpgrade", p)
+		b := run(t, "previewServerSideUpgrade", p)
+		if a["planSha256"] != b["planSha256"] {
+			t.Fatalf("two previews with an absent object gave different plan digests: %v vs %v", a["planSha256"], b["planSha256"])
+		}
+		foundCreate := false
+		for _, item := range a["resources"].([]any) {
+			m := item.(map[string]any)
+			if m["name"] == "planned-new" {
+				foundCreate = true
+				if m["action"] != "CREATE" {
+					t.Fatalf("expected CREATE action for absent object, got: %v", m)
+				}
+			}
+		}
+		if !foundCreate {
+			t.Fatalf("expected planned-new in preview resources: %v", a["resources"])
+		}
+
+		// Simulate another actor recreating the object with Helm ownership metadata before
+		// upgradeServerSide runs -> our CREATE->UPDATE pin MUST reject with PLAN_STALE!
+		s.mu.Lock()
+		s.objects["v1/configmaps/prod/planned-new"] = map[string]any{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+			"metadata": map[string]any{
+				"name":            "planned-new",
+				"namespace":       "prod",
+				"uid":             "external-uid-1",
+				"generation":      int64(1),
+				"resourceVersion": s.nextRV(),
+				"labels":          map[string]any{"app.kubernetes.io/managed-by": "Helm"},
+				"annotations": map[string]any{
+					"meta.helm.sh/release-name":      "plan",
+					"meta.helm.sh/release-namespace": "prod",
+				},
+			},
+			"data": map[string]any{"k": "v"},
+		}
+		s.mu.Unlock()
+		stale := dispatchJSON(t, "upgradeServerSide", map[string]any{
+			"preview":            p,
+			"expectedPlanSha256": a["planSha256"],
+		})
+		if stale["ok"] == true || stale["error"].(map[string]any)["code"] != "PLAN_STALE" {
+			t.Fatalf("expected PLAN_STALE after concurrent object creation, got: %v", stale)
+		}
+	})
+
+	t.Run("SSAFieldManagerAndHookDigest", func(t *testing.T) {
+		run(t, "install", req("shop", ""))
+		p := req("shop", "")
+		delete(p, "serverSideApply")
+		p["fieldManager"] = "my-platform"
+		p["chart"] = chart("2.0.0", "")
+		original := p["chart"]
+		a := run(t, "previewServerSideUpgrade", p)
+		p["chart"] = chart("2.0.0", hook)
+		b := run(t, "previewServerSideUpgrade", p)
+		if a["planSha256"] == b["planSha256"] {
+			t.Fatal("adding hook changed chart/hooks but preserved SSA planSha256")
+		}
+		p["chart"] = original
+		manager.Store("")
+		result := run(t, "upgradeServerSide", map[string]any{"preview": p, "expectedPlanSha256": a["planSha256"]})
+		if result["fieldManager"] != "my-platform" || manager.Load() != "my-platform" {
+			t.Fatalf("fieldManager mismatch: receipt=%v persistentPATCH=%v", result["fieldManager"], manager.Load())
+		}
+
+		// ForceConflicts change must also invalidate planSha256.
+		pForce := req("shop", "")
+		delete(pForce, "serverSideApply")
+		pForce["fieldManager"] = "my-platform"
+		pForce["chart"] = chart("2.0.0", "")
+		pForce["forceConflicts"] = true
+		c := run(t, "previewServerSideUpgrade", pForce)
+		if a["planSha256"] == c["planSha256"] {
+			t.Fatal("changing forceConflicts preserved SSA planSha256")
+		}
+	})
+}
+
+func TestCancelPreRegisteredCallId(t *testing.T) {
+	// Calling Cancel before Dispatch registers callId returns false (matching C ABI contract)
+	// and must still cancel the subsequent Dispatch immediately upon entry.
+	const callID = uint64(987654321)
+	if Cancel(callID) {
+		t.Fatal("expected Cancel before Dispatch to return false")
+	}
+	s := startMockK8s(t, "v1.35.0", "1", "35", "")
+	res := Dispatch([]byte(fmt.Sprintf(
+		`{"operation":"clusterCapabilities","callId":%d,"request":{"connection":{"serverUrl":%q,"authType":"BEARER_TOKEN","bearerToken":"tok","caCertificatePem":%q}}}`,
+		callID, s.bearerConn()["serverUrl"], s.bearerConn()["caCertificatePem"],
+	)))
+	if !strings.Contains(string(res), `"CANCELLED"`) {
+		t.Fatalf("expected immediate CANCELLED from pre-registered cancel, got: %s", string(res))
+	}
+}
+
+func TestSqlDriverCacheFailClosed(t *testing.T) {
+	sqlDriverCacheMu.Lock()
+	origCache := sqlDriverCache
+	origPending := sqlDriverPending
+	fake := map[string]*driver.SQL{}
+	for i := range maxSQLDriverCacheSize {
+		fake[fmt.Sprintf("k-%d", i)] = nil
+	}
+	sqlDriverCache = fake
+	sqlDriverPending = map[string]*sqlDriverCall{}
+	sqlDriverCacheMu.Unlock()
+	defer func() {
+		sqlDriverCacheMu.Lock()
+		sqlDriverCache = origCache
+		sqlDriverPending = origPending
+		sqlDriverCacheMu.Unlock()
+	}()
+
+	if _, err := getOrOpenSQLDriver("postgres://example.invalid/db", "ns-overflow"); err != errSQLDriverCacheFull {
+		t.Fatalf("expected errSQLDriverCacheFull when cache is full, got: %v", err)
+	}
+}
+
+func TestClusterLookupDriftAndExpiredCancel(t *testing.T) {
+	for _, op := range []string{"install", "upgrade", "upgradeServerSide"} {
+		t.Run("LookupDrift_"+op, func(t *testing.T) {
+			s := startMockK8s(t, "v1.35.0", "1", "35", "")
+			var hits atomic.Int32
+			var writes atomic.Int32
+			limit := int32(1)
+			if op == "upgradeServerSide" {
+				limit = 2
+			}
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/configmaps/render-switch") {
+					enabled := hits.Add(1) > limit
+					writeJSON(w, http.StatusOK, map[string]any{
+						"apiVersion": "v1",
+						"kind":       "ConfigMap",
+						"metadata":   map[string]any{"name": "render-switch", "namespace": "prod"},
+						"data":       map[string]any{"enabled": fmt.Sprint(enabled)},
+					})
+					return
+				}
+				if r.Method != http.MethodGet && r.Method != http.MethodHead && r.URL.Query().Get("dryRun") == "" {
+					writes.Add(1)
+				}
+				s.serve(w, r)
+			}))
+			defer srv.Close()
+			conn := s.bearerConn()
+			conn["serverUrl"] = srv.URL
+			conn["caCertificatePem"] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+			req := map[string]any{
+				"connection":               conn,
+				"release":                  map[string]any{"name": "demo", "namespace": "prod"},
+				"disableOpenApiValidation": true,
+			}
+			if op != "install" {
+				req["chart"] = map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": buildInMemoryChart(t, "1.0.0", "")}
+				req["serverSideApply"] = true
+				if out := dispatchJSON(t, "install", req); out["ok"] != true {
+					t.Fatal(out["error"])
+				}
+				delete(req, "serverSideApply")
+			}
+			writes.Store(0)
+			extra := `{{ if eq (lookup "v1" "ConfigMap" "prod" "render-switch").data.enabled "true" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: late-extra
+{{ end }}
+`
+			req["chart"] = map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": buildInMemoryChart(t, "2.0.0", extra)}
+			wantCode := "POLICY_VIOLATION"
+			if op == "upgradeServerSide" {
+				prev := dispatchJSON(t, "previewServerSideUpgrade", req)
+				if prev["ok"] != true {
+					t.Fatal(prev["error"])
+				}
+				p := prev["result"].(map[string]any)
+				req = map[string]any{"preview": req, "expectedPlanSha256": p["planSha256"]}
+				wantCode = "PLAN_STALE"
+			} else {
+				req["guardrails"] = map[string]any{"maxResources": 2}
+			}
+			out := dispatchJSON(t, op, req)
+			s.mu.Lock()
+			_, persisted := s.objects["v1/configmaps/prod/late-extra"]
+			s.mu.Unlock()
+			if out["ok"] == true || persisted || writes.Load() != 0 {
+				t.Fatalf("%s: expected rejection with zero writes and no late-extra; ok=%v writes=%d persisted=%v err=%v", op, out["ok"], writes.Load(), persisted, out["error"])
+			}
+			errObj := out["error"].(map[string]any)
+			if errObj["code"] != wantCode || errObj["mutationOutcome"] != "NOT_ATTEMPTED" {
+				t.Fatalf("%s: expected %s/NOT_ATTEMPTED, got: %v", op, wantCode, errObj)
+			}
+		})
+	}
+
+	t.Run("ExpiredPendingCancelIgnored", func(t *testing.T) {
+		const id = uint64(412871)
+		s := startMockK8s(t, "v1.35.0", "1", "35", "")
+		Cancel(id)
+		callMu.Lock()
+		pendingCancels[id] = time.Now().Add(-pendingCancelTTL - time.Second)
+		callMu.Unlock()
+		res := Dispatch([]byte(fmt.Sprintf(
+			`{"operation":"clusterCapabilities","callId":%d,"request":{"connection":{"serverUrl":%q,"authType":"BEARER_TOKEN","bearerToken":%q,"caCertificatePem":%q}}}`,
+			id, s.url(), s.token, s.caPEM,
+		)))
+		if strings.Contains(string(res), `"CANCELLED"`) || !strings.Contains(string(res), `"ok":true`) {
+			t.Fatalf("expected ok:true after expired pending cancel, got: %s", string(res))
+		}
+	})
+}
+
+func TestConcurrentServerSideFieldManagers(t *testing.T) {
+	for _, mgr := range []string{"helm", "review-a", "review-b"} {
+		t.Run(mgr, func(t *testing.T) {
+			t.Parallel()
+			s := startMockK8s(t, "v1.35.0", "1", "35", "")
+			var observing atomic.Bool
+			var dry, live atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if observing.Load() && r.Method == http.MethodPatch && strings.Contains(r.Header.Get("Content-Type"), "apply-patch") {
+					if r.URL.Query().Get("dryRun") == "All" {
+						dry.Add(1)
+					} else {
+						live.Add(1)
+					}
+					if got := r.URL.Query().Get("fieldManager"); got != mgr {
+						t.Errorf("manager=%q want %q", got, mgr)
+					}
+				}
+				s.serve(w, r)
+			}))
+			defer srv.Close()
+			conn := s.bearerConn()
+			conn["serverUrl"] = srv.URL
+			conn["caCertificatePem"] = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+			req := map[string]any{
+				"connection":               conn,
+				"release":                  map[string]any{"name": "demo", "namespace": "prod"},
+				"disableOpenApiValidation": true,
+				"serverSideApply":          true,
+				"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": buildInMemoryChart(t, "1.0.0", "")},
+			}
+			if out := dispatchJSON(t, "install", req); out["ok"] != true {
+				t.Fatal(out["error"])
+			}
+			delete(req, "serverSideApply")
+			if mgr != "helm" {
+				req["fieldManager"] = mgr
+			}
+			req["chart"] = map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": buildInMemoryChart(t, "2.0.0", "")}
+			observing.Store(true)
+			prev := dispatchJSON(t, "previewServerSideUpgrade", req)
+			if prev["ok"] != true {
+				t.Fatal(prev["error"])
+			}
+			planSHA := prev["result"].(map[string]any)["planSha256"]
+			out := dispatchJSON(t, "upgradeServerSide", map[string]any{"preview": req, "expectedPlanSha256": planSHA})
+			if out["ok"] != true {
+				t.Fatal(out["error"])
+			}
+			if out["result"].(map[string]any)["fieldManager"] != mgr || dry.Load() == 0 || live.Load() == 0 {
+				t.Fatalf("missing PATCH or incorrect receipt: ok=%v dry=%d live=%d mgr=%v", out["ok"], dry.Load(), live.Load(), out["result"].(map[string]any)["fieldManager"])
+			}
+		})
+	}
+}
+
+func TestListReleasesPendingStatesBitmask(t *testing.T) {
+	srv := startMockK8s(t, "v1.35.2", "1", "35", "")
+	defer srv.server.Close()
+
+	chartB64 := buildInMemoryChart(t, "1.0.0", "")
+	for _, name := range []string{"rel-pi", "rel-pu"} {
+		inst := dispatchJSON(t, "install", map[string]any{
+			"connection":               srv.bearerConn(),
+			"release":                  map[string]any{"namespace": "ns1", "name": name},
+			"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartB64},
+			"disableOpenApiValidation": true,
+		})
+		if inst["ok"] != true {
+			t.Fatalf("install %s failed: %v", name, inst)
+		}
+	}
+
+	// Mutate stored Secret labels AND encoded Helm release info.status to simulate pending-install vs pending-upgrade
+	rewriteReleaseStatus := func(obj map[string]any, status string) {
+		obj["metadata"].(map[string]any)["labels"].(map[string]any)["status"] = status
+		dataMap := obj["data"].(map[string]any)
+		// K8s Secret JSON stores data.release base64-encoded; Helm stores base64(gzip(json)) inside it.
+		outerB64 := dataMap["release"].(string)
+		innerB64Bytes, err := base64.StdEncoding.DecodeString(outerB64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gzBytes, err := base64.StdEncoding.DecodeString(string(innerB64Bytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		gr, err := gzip.NewReader(bytes.NewReader(gzBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		relJSON, err := io.ReadAll(gr)
+		_ = gr.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var relMap map[string]any
+		if err := json.Unmarshal(relJSON, &relMap); err != nil {
+			t.Fatal(err)
+		}
+		relMap["info"].(map[string]any)["status"] = status
+		updatedJSON, _ := json.Marshal(relMap)
+		var gzBuf bytes.Buffer
+		gw := gzip.NewWriter(&gzBuf)
+		_, _ = gw.Write(updatedJSON)
+		_ = gw.Close()
+		newInnerB64 := base64.StdEncoding.EncodeToString(gzBuf.Bytes())
+		dataMap["release"] = base64.StdEncoding.EncodeToString([]byte(newInnerB64))
+	}
+	srv.mu.Lock()
+	for k, obj := range srv.objects {
+		if strings.HasPrefix(k, "v1/secrets/ns1/sh.helm.release.v1.rel-pi.") {
+			rewriteReleaseStatus(obj, "pending-install")
+		}
+		if strings.HasPrefix(k, "v1/secrets/ns1/sh.helm.release.v1.rel-pu.") {
+			rewriteReleaseStatus(obj, "pending-upgrade")
+		}
+	}
+	srv.mu.Unlock()
+
+	piResp := dispatchJSON(t, "listReleases", map[string]any{
+		"connection": srv.bearerConn(),
+		"namespace":  "ns1",
+		"statuses":   []string{"PENDING_INSTALL"},
+	})
+	if piResp["ok"] != true {
+		t.Fatalf("listReleases PENDING_INSTALL failed: %v", piResp)
+	}
+	piList := piResp["result"].(map[string]any)["releases"].([]any)
+	if len(piList) != 1 || piList[0].(map[string]any)["name"] != "rel-pi" {
+		t.Fatalf("expected only rel-pi for PENDING_INSTALL, got: %v", piList)
+	}
+
+	puResp := dispatchJSON(t, "listReleases", map[string]any{
+		"connection": srv.bearerConn(),
+		"namespace":  "ns1",
+		"statuses":   []string{"PENDING_UPGRADE"},
+	})
+	if puResp["ok"] != true {
+		t.Fatalf("listReleases PENDING_UPGRADE failed: %v", puResp)
+	}
+	puList := puResp["result"].(map[string]any)["releases"].([]any)
+	if len(puList) != 1 || puList[0].(map[string]any)["name"] != "rel-pu" {
+		t.Fatalf("expected only rel-pu for PENDING_UPGRADE, got: %v", puList)
+	}
+}
+
+// P2-01 & P2-04: previewUpgrade(hideSecret=true) must not report phantom DELETE for Secrets,
+// and online previews must respect disableOpenApiValidation.
+func TestPreviewHideSecretAndOpenApiValidationPassthrough(t *testing.T) {
+	srv := startMockK8s(t, "v1.35.2", "1", "35", "")
+	defer srv.server.Close()
+
+	chartDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(chartDir, "templates"), 0700)
+	_ = os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte(
+		"apiVersion: v2\nname: secprev\nversion: 1.0.0\ntype: application\n",
+	), 0600)
+	_ = os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("secVal: s1\n"), 0600)
+	_ = os.WriteFile(filepath.Join(chartDir, "templates", "all.yaml"), []byte(
+		"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-cm\ndata:\n  ok: \"1\"\n---\n"+
+			"apiVersion: v1\nkind: Secret\nmetadata:\n  name: {{ .Release.Name }}-sec\nstringData:\n  v: {{ .Values.secVal | quote }}\n",
+	), 0600)
+	pkg := dispatchJSON(t, "package", map[string]any{"chartPath": chartDir, "sourceDateEpochSeconds": 1700000000})
+	chartB64 := pkg["result"].(map[string]any)["archiveBase64"].(string)
+
+	// P2-04: online previewInstall with disableOpenApiValidation=true skips /openapi
+	srv.mu.Lock()
+	srv.openAPIHits = 0
+	srv.mu.Unlock()
+	pInstDisabled := dispatchJSON(t, "previewInstall", map[string]any{
+		"mode":                     "HELM_CLUSTER_PREVIEW",
+		"connection":               srv.bearerConn(),
+		"release":                  map[string]any{"namespace": "prod", "name": "app"},
+		"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartB64},
+		"disableOpenApiValidation": true,
+	})
+	if pInstDisabled["ok"] != true {
+		t.Fatalf("previewInstall disableOpenApiValidation=true failed: %v", pInstDisabled)
+	}
+	srv.mu.Lock()
+	hitsDisabled := srv.openAPIHits
+	srv.mu.Unlock()
+	if hitsDisabled != 0 {
+		t.Fatalf("P2-04: expected 0 OpenAPI requests when disableOpenApiValidation=true, got %d", hitsDisabled)
+	}
+
+	// P2-04: online previewInstall with disableOpenApiValidation=false requests /openapi
+	_ = dispatchJSON(t, "previewInstall", map[string]any{
+		"mode":                     "HELM_CLUSTER_PREVIEW",
+		"connection":               srv.bearerConn(),
+		"release":                  map[string]any{"namespace": "prod", "name": "app"},
+		"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartB64},
+		"disableOpenApiValidation": false,
+	})
+	srv.mu.Lock()
+	hitsEnabled := srv.openAPIHits
+	srv.mu.Unlock()
+	if hitsEnabled == 0 {
+		t.Fatal("P2-04: expected previewInstall(disableOpenApiValidation=false) to query OpenAPI endpoint")
+	}
+
+	// Install rev 1
+	if r := dispatchJSON(t, "install", map[string]any{
+		"connection":               srv.bearerConn(),
+		"release":                  map[string]any{"namespace": "prod", "name": "app"},
+		"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartB64},
+		"disableOpenApiValidation": true,
+	}); r["ok"] != true {
+		t.Fatalf("install failed: %v", r)
+	}
+
+	// P2-01: previewUpgrade with hideSecret=true on identical chart -> NO phantom DELETE!
+	hiddenPrev := dispatchJSON(t, "previewUpgrade", map[string]any{
+		"connection":               srv.bearerConn(),
+		"release":                  map[string]any{"namespace": "prod", "name": "app"},
+		"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartB64},
+		"hideSecret":               true,
+		"disableOpenApiValidation": true,
+	})
+	if hiddenPrev["ok"] != true {
+		t.Fatalf("previewUpgrade hideSecret=true failed: %v", hiddenPrev)
+	}
+	resList := hiddenPrev["result"].(map[string]any)["resources"].([]any)
+	if len(resList) != 1 || resList[0].(map[string]any)["kind"] != "ConfigMap" || resList[0].(map[string]any)["action"] != "NO_CHANGE" {
+		t.Fatalf("P2-01: expected only ConfigMap NO_CHANGE (no phantom Secret DELETE), got: %v", resList)
+	}
+
+	// P2-01: previewUpgrade with hideSecret=false and updated Secret -> shows Secret UPDATE!
+	shownPrev := dispatchJSON(t, "previewUpgrade", map[string]any{
+		"connection":               srv.bearerConn(),
+		"release":                  map[string]any{"namespace": "prod", "name": "app"},
+		"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartB64},
+		"values":                   map[string]any{"values": map[string]any{"secVal": "s2"}},
+		"hideSecret":               false,
+		"disableOpenApiValidation": true,
+	})
+	if shownPrev["ok"] != true {
+		t.Fatalf("previewUpgrade hideSecret=false failed: %v", shownPrev)
+	}
+	foundSecUpdate := false
+	for _, r := range shownPrev["result"].(map[string]any)["resources"].([]any) {
+		m := r.(map[string]any)
+		if m["kind"] == "Secret" && m["action"] == "UPDATE" {
+			foundSecUpdate = true
+		}
+	}
+	if !foundSecUpdate {
+		t.Fatalf("P2-01: expected Secret UPDATE when hideSecret=false, got: %v", shownPrev["result"])
+	}
+
+	// P2-04: previewUpgrade & previewServerSideUpgrade also query OpenAPI when disableOpenApiValidation=false
+	for _, op := range []string{"previewUpgrade", "previewServerSideUpgrade"} {
+		srv.mu.Lock()
+		srv.openAPIHits = 0
+		srv.mu.Unlock()
+		_ = dispatchJSON(t, op, map[string]any{
+			"connection":               srv.bearerConn(),
+			"release":                  map[string]any{"namespace": "prod", "name": "app"},
+			"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartB64},
+			"disableOpenApiValidation": false,
+		})
+		srv.mu.Lock()
+		hits := srv.openAPIHits
+		srv.mu.Unlock()
+		if hits == 0 {
+			t.Fatalf("P2-04: expected %s(disableOpenApiValidation=false) to query OpenAPI endpoint", op)
+		}
+	}
+}
+
+func TestReleaseValuesDeduplicationReadinessProxyAndErrorClassification(t *testing.T) {
+	srv := startMockK8s(t, "v1.35.0", "1", "35", "")
+	defer srv.server.Close()
+
+	// Wrap server handler to count Deployment GETs for Opt 3 and simulate non-release 404 for P3-1.
+	var deployGetCount atomic.Int32
+	origHandler := srv.server.Config.Handler
+	srv.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/apis/apps/v1/namespaces/prod/deployments/") {
+			deployGetCount.Add(1)
+		}
+		origHandler.ServeHTTP(w, r)
+	})
+
+	chartV1 := buildInMemoryChart(t, "1.0.0", "")
+	largeVal := strings.Repeat("x", 5<<20) // 5 MiB: previously doubled with valuesJson and exceeded 16 MiB limit or doubled payload
+	inst := dispatchJSON(t, "install", map[string]any{
+		"connection":               srv.bearerConn(),
+		"release":                  map[string]any{"namespace": "prod", "name": "bigvals"},
+		"chart":                    map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartV1},
+		"values":                   map[string]any{"values": map[string]any{"blob": largeVal}},
+		"disableOpenApiValidation": true,
+	})
+	if inst["ok"] != true {
+		t.Fatalf("install with 5 MiB values failed: %v", inst)
+	}
+
+	// P2-1: getReleaseValues returns values once (omitting duplicate valuesJson) and succeeds near 8 MiB boundary.
+	gv := dispatchJSON(t, "getReleaseValues", map[string]any{
+		"connection": srv.bearerConn(),
+		"release":    map[string]any{"namespace": "prod", "name": "bigvals"},
+		"mode":       "SUPPLIED",
+	})
+	if gv["ok"] != true {
+		t.Fatalf("P2-1 regression: getReleaseValues failed on 5 MiB values: %v", gv)
+	}
+	gvRes := gv["result"].(map[string]any)
+	if _, hasDup := gvRes["valuesJson"]; hasDup {
+		t.Fatalf("P2-1 regression: expected wire valuesJson to be omitted to avoid response doubling")
+	}
+	if len(gvRes["values"].(map[string]any)["blob"].(string)) != 5<<20 {
+		t.Fatalf("expected 5 MiB values blob intact")
+	}
+
+	// P2-3: previewRollback with targetRevision=0 on rev 1 must fail with INVALID_REQUEST.
+	prb := dispatchJSON(t, "previewRollback", map[string]any{
+		"connection":     srv.bearerConn(),
+		"release":        map[string]any{"namespace": "prod", "name": "bigvals"},
+		"targetRevision": 0,
+	})
+	if prb["ok"] != false || prb["error"].(map[string]any)["code"] != "INVALID_REQUEST" {
+		t.Fatalf("P2-3 regression: expected INVALID_REQUEST for previewRollback rev=1 targetRevision=0, got: %v", prb)
+	}
+
+	// Opt 3: getReleaseReadiness must fetch Deployment only ONCE (reusing unstructured object).
+	deployGetCount.Store(0)
+	ready := dispatchJSON(t, "getReleaseReadiness", map[string]any{
+		"connection": srv.bearerConn(),
+		"release":    map[string]any{"namespace": "prod", "name": "bigvals"},
+	})
+	if ready["ok"] != true {
+		t.Fatalf("releaseReadiness failed: %v", ready)
+	}
+	if got := deployGetCount.Load(); got != 1 {
+		t.Fatalf("Opt 3 regression: expected exactly 1 Deployment GET during readiness, got %d", got)
+	}
+	deps := ready["result"].(map[string]any)["deployments"].([]any)
+	if len(deps) != 1 || deps[0].(map[string]any)["state"] != "PRESENT" {
+		t.Fatalf("expected populated deployment readiness observation, got: %v", deps)
+	}
+
+	// P2-7: uninstall(ignoreNotFound=true) with guardrails succeeds idempotently when absent,
+	// but still fails when explicit expectedLatestRevision pin is specified.
+	idemUninst := dispatchJSON(t, "uninstall", map[string]any{
+		"connection":     srv.bearerConn(),
+		"release":        map[string]any{"namespace": "prod", "name": "does-not-exist"},
+		"ignoreNotFound": true,
+		"guardrails":     map[string]any{"maxResources": 10},
+	})
+	if idemUninst["ok"] != true {
+		t.Fatalf("P2-7 regression: expected idempotent success for guarded uninstall(ignoreNotFound=true), got: %v", idemUninst)
+	}
+	pinnedUninst := dispatchJSON(t, "uninstall", map[string]any{
+		"connection":     srv.bearerConn(),
+		"release":        map[string]any{"namespace": "prod", "name": "does-not-exist"},
+		"ignoreNotFound": true,
+		"guardrails":     map[string]any{"expectedLatestRevision": 1},
+	})
+	if pinnedUninst["ok"] != false || pinnedUninst["error"].(map[string]any)["code"] != "RELEASE_NOT_FOUND" {
+		t.Fatalf("expected RELEASE_NOT_FOUND when explicit expectedLatestRevision pin fails on missing release, got: %v", pinnedUninst)
+	}
+
+	// P3-1: Generic K8s 404 (non-release) maps to CLUSTER_ERROR (404), while absent Helm release maps to RELEASE_NOT_FOUND.
+	s404 := &clusterSession{}
+	s404.recordStatus(http.StatusNotFound, "NotFound")
+	generic404 := classifyClusterError(s404, io.EOF, false)
+	if generic404.Error.Code != "CLUSTER_ERROR" || generic404.Error.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("P3-1 regression: expected CLUSTER_ERROR for generic 404, got: %+v", generic404.Error)
+	}
+
+	// P3-2: previewInstall rejects unknown preview mode.
+	badMode := dispatchJSON(t, "previewInstall", map[string]any{
+		"release": map[string]any{"namespace": "prod", "name": "m"},
+		"chart":   map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartV1},
+		"mode":    "UNKNOWN_MODE",
+	})
+	if badMode["ok"] != false || badMode["error"].(map[string]any)["code"] != "INVALID_REQUEST" {
+		t.Fatalf("P3-2 regression: expected INVALID_REQUEST for unknown preview mode, got: %v", badMode)
+	}
+
+	// P3-3: limitedBufferWriter bounds memory and truncates cleanly on UTF-8 rune boundaries.
+	lw := &limitedBufferWriter{limit: 5}
+	_, _ = lw.Write([]byte("abc汉def")) // "abc" (3B) + "汉" (3B -> straddles 5B cap)
+	truncated := truncateValidUTF8(lw.buf.Bytes())
+	if !utf8.ValidString(truncated) || truncated != "abc" {
+		t.Fatalf("P3-3 regression: expected valid UTF-8 truncation 'abc', got %q", truncated)
+	}
+
+	// P3-18: validateGuardrailPolicy rejects non-lowercase-64-hex SHA-256 digests.
+	badDigest := dispatchJSON(t, "previewInstall", map[string]any{
+		"release":    map[string]any{"namespace": "prod", "name": "m"},
+		"chart":      map[string]any{"type": "ARCHIVE_BYTES", "archiveBase64": chartV1},
+		"mode":       "OFFLINE_RENDER",
+		"guardrails": map[string]any{"expectedManifestSha256": strings.Repeat("A", 64)},
+	})
+	if badDigest["ok"] != false || badDigest["error"].(map[string]any)["code"] != "INVALID_REQUEST" {
+		t.Fatalf("P3-18 regression: expected INVALID_REQUEST for uppercase digest, got: %v", badDigest)
+	}
+
+	// Opt 2: kubeconfig proxy-url with invalid scheme is rejected explicitly instead of silently ignored.
+	badProxyKC := `apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster:
+    server: https://127.0.0.1:6443
+    insecure-skip-tls-verify: true
+    proxy-url: ftp://127.0.0.1:8080
+contexts:
+- name: ctx
+  context:
+    cluster: c
+    user: u
+current-context: ctx
+users:
+- name: u
+  user:
+    token: t
+`
+	if _, err := openClusterSession(t.Context(), clusterConnectionInput{
+		KubeconfigYAML:     badProxyKC,
+		InsecureSkipVerify: true,
+	}, true); err == nil {
+		t.Fatalf("Opt 2 regression: expected invalid kubeconfig proxy-url scheme to fail")
 	}
 }

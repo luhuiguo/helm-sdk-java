@@ -285,6 +285,7 @@ var supportedOperations = []string{
 	"pushOciChart",
 	"pullOciArtifact",
 	"pushOciArtifact",
+	"listOciReferrers",
 	"listDependencies",
 	"buildLockedDependencies",
 	"updateDependencies",
@@ -378,12 +379,18 @@ func Dispatch(data []byte) (out []byte) {
 					"SERVER_DRY_RUN",
 					"REPOSITORY_INDEX_GENERATION",
 					"OCI_REDIRECTS_AND_PROVENANCE",
+					"OCI_CHART_ANNOTATIONS",
+					"OCI_REFERRERS",
 					"GENERIC_OCI_ARTIFACTS",
+					"REPOSITORY_AND_OCI_MTLS",
+					"GUARDRAIL_FORBIDDEN_METADATA",
+					"DRY_RUN_HIDE_SECRET",
 					"OFFLINE_OCI_DEPENDENCIES",
 					"CONTROLLED_ONLINE_DEPENDENCIES",
 					"CHART_SCAFFOLD_CREATE",
 					"SQL_STORAGE_DRIVER",
 					"OPENPGP_SIGNING_SUBKEYS",
+					"OPENPGP_MULTI_BLOCK_AND_KEYBOX",
 					"STRUCTURED_SAFE_DIAGNOSTICS",
 				},
 				StorageDrivers:  []string{"SECRET", "CONFIGMAP", "SQL"},
@@ -467,6 +474,8 @@ func Dispatch(data []byte) (out []byte) {
 		resp = handlePullOCIArtifact(ctx, env.Request)
 	case "pushOciArtifact":
 		resp = handlePushOCIArtifact(ctx, env.Request)
+	case "listOciReferrers":
+		resp = handleListOCIReferrers(ctx, env.Request)
 	case "listDependencies":
 		resp = handleListDependencies(ctx, env.Request)
 	case "buildLockedDependencies":

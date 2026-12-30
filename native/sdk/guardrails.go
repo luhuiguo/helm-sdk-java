@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	yaml "go.yaml.in/yaml/v3"
 	"helm.sh/helm/v4/pkg/postrenderer"
@@ -47,6 +48,97 @@ type guardrailPolicy struct {
 	ExpectedManifestSHA256          string   `json:"expectedManifestSha256,omitempty"`
 	ExpectedTargetManifestSHA256    string   `json:"expectedTargetManifestSha256,omitempty"`
 	RequireHelmOwnership            bool     `json:"requireHelmOwnership,omitempty"`
+	ForbiddenAnnotationKeys         []string `json:"forbiddenAnnotationKeys,omitempty"`
+	ForbiddenLabelKeys              []string `json:"forbiddenLabelKeys,omitempty"`
+}
+
+const maxForbiddenMetadataPatterns = 128
+
+func validateGuardrailPolicy(policy *guardrailPolicy) error {
+	if policy == nil {
+		return nil
+	}
+	if policy.ExpectedManifestSHA256 != "" && !sha256Pattern.MatchString(policy.ExpectedManifestSHA256) {
+		return errors.New("expectedManifestSha256 must be a lowercase 64-char SHA-256 hex string")
+	}
+	if policy.ExpectedTargetManifestSHA256 != "" && !sha256Pattern.MatchString(policy.ExpectedTargetManifestSHA256) {
+		return errors.New("expectedTargetManifestSha256 must be a lowercase 64-char SHA-256 hex string")
+	}
+	if err := validateForbiddenMetadataPatterns(policy.ForbiddenAnnotationKeys, "forbiddenAnnotationKeys"); err != nil {
+		return err
+	}
+	if err := validateForbiddenMetadataPatterns(policy.ForbiddenLabelKeys, "forbiddenLabelKeys"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateForbiddenMetadataPatterns(patterns []string, fieldName string) error {
+	if len(patterns) > maxForbiddenMetadataPatterns {
+		return fmt.Errorf("%s exceeds maximum of %d patterns", fieldName, maxForbiddenMetadataPatterns)
+	}
+	for _, p := range patterns {
+		if len(p) == 0 || len(p) > 256 || strings.TrimSpace(p) != p {
+			return fmt.Errorf("%s entry must be non-empty, trimmed, and <= 256 bytes", fieldName)
+		}
+		for _, r := range p {
+			if r <= 0x20 || r == 0x7f {
+				return fmt.Errorf("%s entry contains whitespace or control characters", fieldName)
+			}
+		}
+		if strings.Contains(p, "*") {
+			if !strings.HasSuffix(p, "/*") || len(p) <= 2 || strings.Count(p, "*") != 1 {
+				return fmt.Errorf("%s wildcard is only allowed as a trailing '/*' prefix pattern", fieldName)
+			}
+		}
+	}
+	return nil
+}
+
+func matchesMetadataKeyPattern(key, pattern string) bool {
+	if strings.HasSuffix(pattern, "/*") {
+		return strings.HasPrefix(key, strings.TrimSuffix(pattern, "*"))
+	}
+	return key == pattern
+}
+
+func checkForbiddenMetadataOnObject(policy *guardrailPolicy, obj *unstructured.Unstructured, resourceDesc, source string) error {
+	if policy == nil || obj == nil {
+		return nil
+	}
+	if len(policy.ForbiddenAnnotationKeys) > 0 {
+		anns := obj.GetAnnotations()
+		if len(anns) > 0 {
+			for _, k := range slices.Sorted(maps.Keys(anns)) {
+				for _, pat := range policy.ForbiddenAnnotationKeys {
+					if matchesMetadataKeyPattern(k, pat) {
+						return &policyViolationError{
+							message: fmt.Sprintf("%s resource %s carries forbidden annotation key %q", source, resourceDesc, k),
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(policy.ForbiddenLabelKeys) > 0 {
+		lbls := obj.GetLabels()
+		if len(lbls) > 0 {
+			for _, k := range slices.Sorted(maps.Keys(lbls)) {
+				for _, pat := range policy.ForbiddenLabelKeys {
+					if matchesMetadataKeyPattern(k, pat) {
+						return &policyViolationError{
+							message: fmt.Sprintf("%s resource %s carries forbidden label key %q", source, resourceDesc, k),
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func needsLiveGuardrailCheck(policy *guardrailPolicy) bool {
+	return policy != nil && (policy.RequireHelmOwnership || len(policy.ForbiddenAnnotationKeys) > 0 || len(policy.ForbiddenLabelKeys) > 0)
 }
 
 type parsedManifestResource struct {
@@ -157,6 +249,9 @@ func checkGuardrailManifest(policy *guardrailPolicy, manifestYAML, defaultNamesp
 				return nil, err
 			}
 		}
+		if err := checkForbiddenMetadataOnObject(policy, res.Object, res.gvKind()+"/"+res.Name, "rendered"); err != nil {
+			return nil, err
+		}
 	}
 	return resources, nil
 }
@@ -237,12 +332,13 @@ func stableObjectProjection(obj *unstructured.Unstructured) map[string]any {
 
 // computeStablePlanFingerprint pins a server-side upgrade preview plan using
 // resource action/UID/metadata.generation (NOT status-volatile resourceVersion!),
-// release revision, chart/values/manifest/hooks digests, fieldManager, and forceConflicts.
+// release revision, chart/values/manifest/hooks digests, fieldManager,
+// forceConflicts, effective hook-disable state, and skipCRDs.
 func computeStablePlanFingerprint(
 	namespace, releaseName string,
 	prevRev int,
 	prevManifestSHA, targetManifestSHA, chartSHA, valuesSHA, hooksSHA, fieldManager string,
-	forceConflicts bool,
+	forceConflicts, effectiveDisableHooks, skipCRDs bool,
 	resources []planPinResource,
 ) string {
 	payload := map[string]any{
@@ -256,6 +352,8 @@ func computeStablePlanFingerprint(
 		"hooksSha256":      hooksSHA,
 		"fieldManager":     fieldManager,
 		"forceConflicts":   forceConflicts,
+		"disableHooks":     effectiveDisableHooks,
+		"skipCrds":         skipCRDs,
 		"resources":        resources,
 	}
 	raw, _ := json.Marshal(payload)
@@ -396,26 +494,131 @@ func (g *guardrailPostRenderer) Run(renderedManifests *bytes.Buffer) (*bytes.Buf
 	if _, gerr := checkGuardrailManifest(g.guardrails, manifestYAML, g.namespace, len(hooks) > 0, g.hasCRDs); gerr != nil {
 		return nil, &guardrailAbortError{code: "POLICY_VIOLATION", message: gerr.Error()}
 	}
+	if herr := checkGuardrailHooks(g.guardrails, hooks, g.namespace); herr != nil {
+		return nil, &guardrailAbortError{code: "POLICY_VIOLATION", message: herr.Error()}
+	}
 	return out, nil
+}
+
+func needsLiveForbiddenMetadataCheck(policy *guardrailPolicy) bool {
+	return policy != nil && (len(policy.ForbiddenAnnotationKeys) > 0 || len(policy.ForbiddenLabelKeys) > 0)
+}
+
+func selectHooksByEvents(hooks []*v1release.Hook, events ...v1release.HookEvent) []*v1release.Hook {
+	if len(hooks) == 0 || len(events) == 0 {
+		return nil
+	}
+	out := make([]*v1release.Hook, 0, len(hooks))
+	for _, h := range hooks {
+		if h == nil {
+			continue
+		}
+		for _, ev := range h.Events {
+			if slices.Contains(events, ev) {
+				out = append(out, h)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// parseHookDocuments parses all non-empty Helm hook manifests into deduplicated resource docs.
+func parseHookDocuments(hooks []*v1release.Hook, defaultNamespace string) ([]parsedManifestResource, error) {
+	var all []parsedManifestResource
+	for _, h := range hooks {
+		if h == nil || strings.TrimSpace(h.Manifest) == "" {
+			continue
+		}
+		docs, err := parseManifestDocuments(h.Manifest, defaultNamespace)
+		if err != nil {
+			return nil, fmt.Errorf("could not parse hook %q manifest for guardrail validation", h.Name)
+		}
+		all = mergeResourceDocs(all, docs)
+	}
+	return all, nil
+}
+
+// checkGuardrailHooks enforces forbiddenAnnotationKeys and forbiddenLabelKeys
+// on Helm hook manifests before any cluster write or hook execution.
+func checkGuardrailHooks(policy *guardrailPolicy, hooks []*v1release.Hook, defaultNamespace string) error {
+	if !needsLiveForbiddenMetadataCheck(policy) {
+		return nil
+	}
+	for _, h := range hooks {
+		if h == nil || strings.TrimSpace(h.Manifest) == "" {
+			continue
+		}
+		docs, err := parseManifestDocuments(h.Manifest, defaultNamespace)
+		if err != nil {
+			return fmt.Errorf("could not parse hook %q manifest for guardrail validation", h.Name)
+		}
+		for _, doc := range docs {
+			if err := checkForbiddenMetadataOnObject(policy, doc.Object, "hook "+doc.gvKind()+"/"+doc.Name, "rendered"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// mergeResourceDocs merges two resource slices deduplicated by Kubernetes identityKey(),
+// ensuring live guardrail checks cover both modified/created and about-to-be-deleted objects.
+func mergeResourceDocs(a, b []parsedManifestResource) []parsedManifestResource {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]parsedManifestResource, 0, len(a)+len(b))
+	for _, d := range a {
+		k := d.identityKey()
+		if _, exists := seen[k]; !exists {
+			seen[k] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	for _, d := range b {
+		k := d.identityKey()
+		if _, exists := seen[k]; !exists {
+			seen[k] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // guardedStorageDriver validates the exact final rendered release inside Helm's
 // first persistent storage write (Create), closing TOCTOU windows between
 // preflight/preview renders and the actual execution render (e.g. live lookup
 // or cluster capability drift) with zero persisted writes or history deletions
-// on rejection. When maxHistory > 0, history trimming runs strictly AFTER
-// validation passes using Helm's own storage.Storage.Create.
+// on rejection. When rollbackOnFailure triggers after the primary write succeeded,
+// the secondary rollback Create is separately bound to the exact recoverable
+// prior successful release digest so automatic recovery is not blocked by the
+// upgrade target plan digest.
 type guardedStorageDriver struct {
-	inner       driver.Driver
-	namespace   string
-	releaseName string
-	hasCRDs     bool
-	guardrails  *guardrailPolicy
-	hasPrior    bool
-	priorDocs   []parsedManifestResource
-	approved    *approvedPlanBinding
-	maxHistory  int
-	checkOwner  func([]parsedManifestResource) error
+	mu                  sync.Mutex
+	inner               driver.Driver
+	namespace           string
+	releaseName         string
+	hasCRDs             bool
+	disableHooks        bool
+	primaryHookEvents   []v1release.HookEvent
+	rollbackHookEvents  []v1release.HookEvent
+	guardrails          *guardrailPolicy
+	hasPrior            bool
+	priorDocs           []parsedManifestResource
+	primaryDocs         []parsedManifestResource
+	approved            *approvedPlanBinding
+	maxHistory          int
+	checkOwner          func([]parsedManifestResource) error
+	checkHookLive       func([]parsedManifestResource) error
+	allowRollback       bool
+	rollbackManifestSHA string
+	rollbackHooksSHA    string
+	primaryCreated      bool
 }
 
 func (d *guardedStorageDriver) Name() string                             { return d.inner.Name() }
@@ -433,48 +636,7 @@ func (d *guardedStorageDriver) Delete(key string) (release.Releaser, error) {
 	return d.inner.Delete(key)
 }
 
-func (d *guardedStorageDriver) Create(key string, r release.Releaser) error {
-	v1Rel, ok := r.(*v1release.Release)
-	if !ok || v1Rel == nil {
-		return &guardrailAbortError{
-			code:    "INTERNAL_ERROR",
-			message: "Unexpected Helm release object during guardrail verification.",
-		}
-	}
-	if d.approved != nil {
-		actualManifestSHA := sha256Hex([]byte(v1Rel.Manifest))
-		actualHooksSHA := computeHooksDigest(v1Rel.Hooks)
-		if actualManifestSHA != d.approved.manifestSHA || actualHooksSHA != d.approved.hooksSHA {
-			return &guardrailAbortError{
-				code:    "PLAN_STALE",
-				message: "Rendered release manifest or hooks changed after plan approval; no writes were persisted.",
-				details: map[string]string{
-					"expectedManifestSha256": d.approved.manifestSHA,
-					"actualManifestSha256":   actualManifestSHA,
-				},
-			}
-		}
-	}
-	if d.guardrails != nil {
-		nextDocs, gerr := checkGuardrailManifest(d.guardrails, v1Rel.Manifest, d.namespace, len(v1Rel.Hooks) > 0, d.hasCRDs)
-		if gerr != nil {
-			return &guardrailAbortError{code: "POLICY_VIOLATION", message: gerr.Error()}
-		}
-		if d.hasPrior && d.guardrails.RequireSameResourceSet {
-			if err := checkSameResourceSet(d.priorDocs, nextDocs); err != nil {
-				return &guardrailAbortError{code: "POLICY_VIOLATION", message: err.Error()}
-			}
-		}
-		if d.guardrails.RequireHelmOwnership && d.checkOwner != nil {
-			if oerr := d.checkOwner(nextDocs); oerr != nil {
-				var pve *policyViolationError
-				if errors.As(oerr, &pve) {
-					return &guardrailAbortError{code: "POLICY_VIOLATION", message: pve.Error()}
-				}
-				return oerr
-			}
-		}
-	}
+func (d *guardedStorageDriver) persistCreate(key string, r release.Releaser) error {
 	if d.maxHistory > 0 {
 		// Trim history using official Helm Storage semantics strictly AFTER
 		// all guardrail and approved-plan validations succeeded.
@@ -486,7 +648,149 @@ func (d *guardedStorageDriver) Create(key string, r release.Releaser) error {
 	return d.inner.Create(key, r)
 }
 
-func checkHelmOwnershipOnObjects(ctx context.Context, dyn dynamic.Interface, mapper apimeta.RESTMapper, docs []parsedManifestResource, releaseName, namespace string) error {
+func (d *guardedStorageDriver) Create(key string, r release.Releaser) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	v1Rel, ok := r.(*v1release.Release)
+	if !ok || v1Rel == nil {
+		return &guardrailAbortError{
+			code:    "INTERNAL_ERROR",
+			message: "Unexpected Helm release object during guardrail verification.",
+		}
+	}
+
+	actualManifestSHA := sha256Hex([]byte(v1Rel.Manifest))
+	actualHooksSHA := computeHooksDigest(v1Rel.Hooks)
+
+	// Secondary Create after primary upgrade write succeeded: only allowed for
+	// automatic rollbackOnFailure restoring the exact prior successful release,
+	// while re-enforcing manifest, hook, and live-object guardrails before any
+	// rollback release persistence or pre-rollback hook deletion occurs.
+	if d.primaryCreated {
+		if !d.allowRollback || actualManifestSHA != d.rollbackManifestSHA || actualHooksSHA != d.rollbackHooksSHA {
+			return &guardrailAbortError{
+				code:    "PLAN_STALE",
+				message: "Rollback release manifest or hooks did not match the expected prior successful release.",
+				details: map[string]string{
+					"expectedManifestSha256": d.rollbackManifestSHA,
+					"actualManifestSha256":   actualManifestSHA,
+				},
+			}
+		}
+		if d.guardrails != nil {
+			rbDocs, gerr := checkGuardrailManifest(d.guardrails, v1Rel.Manifest, d.namespace, len(v1Rel.Hooks) > 0, false)
+			if gerr != nil {
+				return &guardrailAbortError{code: "POLICY_VIOLATION", message: gerr.Error()}
+			}
+			if herr := checkGuardrailHooks(d.guardrails, v1Rel.Hooks, d.namespace); herr != nil {
+				return &guardrailAbortError{code: "POLICY_VIOLATION", message: herr.Error()}
+			}
+			if needsLiveGuardrailCheck(d.guardrails) && d.checkOwner != nil {
+				liveDocs := mergeResourceDocs(d.primaryDocs, rbDocs)
+				if oerr := d.checkOwner(liveDocs); oerr != nil {
+					var pve *policyViolationError
+					if errors.As(oerr, &pve) {
+						return &guardrailAbortError{code: "POLICY_VIOLATION", message: pve.Error()}
+					}
+					return oerr
+				}
+			}
+			if !d.disableHooks && needsLiveForbiddenMetadataCheck(d.guardrails) && d.checkHookLive != nil && len(v1Rel.Hooks) > 0 {
+				liveHooks := v1Rel.Hooks
+				if len(d.rollbackHookEvents) > 0 {
+					liveHooks = selectHooksByEvents(v1Rel.Hooks, d.rollbackHookEvents...)
+				}
+				if len(liveHooks) > 0 {
+					hookDocs, perr := parseHookDocuments(liveHooks, d.namespace)
+					if perr != nil {
+						return &guardrailAbortError{code: "POLICY_VIOLATION", message: perr.Error()}
+					}
+					if oerr := d.checkHookLive(hookDocs); oerr != nil {
+						var pve *policyViolationError
+						if errors.As(oerr, &pve) {
+							return &guardrailAbortError{code: "POLICY_VIOLATION", message: pve.Error()}
+						}
+						return oerr
+					}
+				}
+			}
+		}
+		return d.persistCreate(key, r)
+	}
+
+	if d.approved != nil {
+		if actualManifestSHA != d.approved.manifestSHA || actualHooksSHA != d.approved.hooksSHA {
+			return &guardrailAbortError{
+				code:    "PLAN_STALE",
+				message: "Rendered release manifest or hooks changed after plan approval; no writes were persisted.",
+				details: map[string]string{
+					"expectedManifestSha256": d.approved.manifestSHA,
+					"actualManifestSha256":   actualManifestSHA,
+				},
+			}
+		}
+	}
+	var primaryDocs []parsedManifestResource
+	if d.guardrails != nil {
+		nextDocs, gerr := checkGuardrailManifest(d.guardrails, v1Rel.Manifest, d.namespace, len(v1Rel.Hooks) > 0, d.hasCRDs)
+		if gerr != nil {
+			return &guardrailAbortError{code: "POLICY_VIOLATION", message: gerr.Error()}
+		}
+		primaryDocs = nextDocs
+		if herr := checkGuardrailHooks(d.guardrails, v1Rel.Hooks, d.namespace); herr != nil {
+			return &guardrailAbortError{code: "POLICY_VIOLATION", message: herr.Error()}
+		}
+		if d.hasPrior && d.guardrails.RequireSameResourceSet {
+			if err := checkSameResourceSet(d.priorDocs, nextDocs); err != nil {
+				return &guardrailAbortError{code: "POLICY_VIOLATION", message: err.Error()}
+			}
+		}
+		if needsLiveGuardrailCheck(d.guardrails) && d.checkOwner != nil {
+			liveDocs := nextDocs
+			if d.hasPrior {
+				liveDocs = mergeResourceDocs(d.priorDocs, nextDocs)
+			}
+			if oerr := d.checkOwner(liveDocs); oerr != nil {
+				var pve *policyViolationError
+				if errors.As(oerr, &pve) {
+					return &guardrailAbortError{code: "POLICY_VIOLATION", message: pve.Error()}
+				}
+				return oerr
+			}
+		}
+		if !d.disableHooks && needsLiveForbiddenMetadataCheck(d.guardrails) && d.checkHookLive != nil && len(v1Rel.Hooks) > 0 {
+			liveHooks := v1Rel.Hooks
+			if len(d.primaryHookEvents) > 0 {
+				liveHooks = selectHooksByEvents(v1Rel.Hooks, d.primaryHookEvents...)
+			}
+			if len(liveHooks) > 0 {
+				hookDocs, perr := parseHookDocuments(liveHooks, d.namespace)
+				if perr != nil {
+					return &guardrailAbortError{code: "POLICY_VIOLATION", message: perr.Error()}
+				}
+				if oerr := d.checkHookLive(hookDocs); oerr != nil {
+					var pve *policyViolationError
+					if errors.As(oerr, &pve) {
+						return &guardrailAbortError{code: "POLICY_VIOLATION", message: pve.Error()}
+					}
+					return oerr
+				}
+			}
+		}
+	}
+	if err := d.persistCreate(key, r); err != nil {
+		return err
+	}
+	d.primaryDocs = primaryDocs
+	d.primaryCreated = true
+	return nil
+}
+
+func checkLiveForbiddenMetadataOnObjects(ctx context.Context, dyn dynamic.Interface, mapper apimeta.RESTMapper, docs []parsedManifestResource, policy *guardrailPolicy) error {
+	if !needsLiveForbiddenMetadataCheck(policy) {
+		return nil
+	}
 	for _, doc := range docs {
 		gv, err := schema.ParseGroupVersion(doc.APIVersion)
 		if err != nil {
@@ -508,10 +812,45 @@ func checkHelmOwnershipOnObjects(ctx context.Context, dyn dynamic.Interface, map
 		if err != nil {
 			return err
 		}
-		if !hasHelmOwnership(obj, releaseName, namespace) {
+		if err := checkForbiddenMetadataOnObject(policy, obj, "hook "+doc.gvKind()+"/"+doc.Name, "existing cluster"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkLiveGuardrailsOnObjects(ctx context.Context, dyn dynamic.Interface, mapper apimeta.RESTMapper, docs []parsedManifestResource, releaseName, namespace string, policy *guardrailPolicy) error {
+	if !needsLiveGuardrailCheck(policy) {
+		return nil
+	}
+	for _, doc := range docs {
+		gv, err := schema.ParseGroupVersion(doc.APIVersion)
+		if err != nil {
+			return err
+		}
+		mapping, err := mapper.RESTMapping(schema.GroupKind{Group: gv.Group, Kind: doc.Kind}, gv.Version)
+		if err != nil {
+			return err
+		}
+		var obj *unstructured.Unstructured
+		if mapping.Scope.Name() == "namespace" {
+			obj, err = dyn.Resource(mapping.Resource).Namespace(doc.Namespace).Get(ctx, doc.Name, metav1.GetOptions{})
+		} else {
+			obj, err = dyn.Resource(mapping.Resource).Get(ctx, doc.Name, metav1.GetOptions{})
+		}
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if policy.RequireHelmOwnership && !hasHelmOwnership(obj, releaseName, namespace) {
 			return &policyViolationError{
 				message: fmt.Sprintf("existing resource %s/%s lacks Helm ownership for release %s/%s", doc.gvKind(), doc.Name, namespace, releaseName),
 			}
+		}
+		if err := checkForbiddenMetadataOnObject(policy, obj, doc.gvKind()+"/"+doc.Name, "existing cluster"); err != nil {
+			return err
 		}
 	}
 	return nil

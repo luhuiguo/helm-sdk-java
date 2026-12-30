@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /**
  * Explicit, immutable Kubernetes cluster connection configuration supporting Bearer tokens, mTLS
@@ -160,6 +161,17 @@ public final class ClusterConnection {
   }
 
   /**
+   * Builds a connection from explicit kubeconfig YAML content with default options (never reads
+   * {@code ~/.kube/config}).
+   *
+   * @param kubeconfigYaml kubeconfig YAML text
+   * @return cluster connection
+   */
+  public static ClusterConnection ofKubeconfig(String kubeconfigYaml) {
+    return fromKubeconfig(kubeconfigYaml).build();
+  }
+
+  /**
    * Starts a builder from an explicit kubeconfig file path on the default host filesystem.
    *
    * @param kubeconfigPath absolute path to a kubeconfig file
@@ -167,6 +179,17 @@ public final class ClusterConnection {
    */
   public static Builder fromKubeconfigFile(Path kubeconfigPath) {
     return new Builder(null, Objects.requireNonNull(kubeconfigPath, "kubeconfigPath"));
+  }
+
+  /**
+   * Builds a connection from an explicit kubeconfig file path with default options (never reads
+   * {@code ~/.kube/config}).
+   *
+   * @param kubeconfigPath absolute path to a kubeconfig file
+   * @return cluster connection
+   */
+  public static ClusterConnection ofKubeconfigFile(Path kubeconfigPath) {
+    return fromKubeconfigFile(kubeconfigPath).build();
   }
 
   /**
@@ -603,13 +626,38 @@ public final class ClusterConnection {
     }
 
     /**
-     * Configures explicit Kubernetes user impersonation headers for all cluster API calls.
+     * Replaces or clears ({@code null}) explicit Kubernetes user impersonation headers for all
+     * cluster API calls.
      *
-     * @param impersonation impersonation settings
+     * @param impersonation impersonation settings, or {@code null} to clear
      * @return this builder
      */
     public Builder impersonation(ClusterImpersonation impersonation) {
       this.impersonation = impersonation;
+      return this;
+    }
+
+    /**
+     * Replaces Kubernetes user impersonation headers for {@code userName} using a lambda builder
+     * operator.
+     *
+     * @param userName Kubernetes username to impersonate
+     * @param configurer impersonation builder operator that must return the supplied builder
+     *     instance
+     * @return this builder
+     */
+    public Builder impersonation(
+        String userName, UnaryOperator<ClusterImpersonation.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      ClusterImpersonation.Builder builder = ClusterImpersonation.builder(userName);
+      ClusterImpersonation.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use impersonation(...) to"
+                + " replace it");
+      }
+      this.impersonation = updated.build();
       return this;
     }
 

@@ -45,6 +45,9 @@ type repositoryConnectionInput struct {
 	BaseURL                string        `json:"baseUrl"`
 	Auth                   repoAuthInput `json:"auth,omitempty"`
 	CACertificatePEM       string        `json:"caCertificatePem,omitempty"`
+	ClientCertPEM          string        `json:"clientCertificatePem,omitempty"`
+	ClientKeyPEM           string        `json:"clientKeyPem,omitempty"`
+	InsecureSkipVerify     bool          `json:"insecureSkipVerify,omitempty"`
 	AllowInsecureHTTP      bool          `json:"allowInsecureHttp,omitempty"`
 	AllowRedirects         *bool         `json:"allowRedirects,omitempty"`
 	AllowedArtifactOrigins []string      `json:"allowedArtifactOrigins,omitempty"`
@@ -53,14 +56,16 @@ type repositoryConnectionInput struct {
 }
 
 type repoClient struct {
-	base           *url.URL
-	sameOrigin     string
-	allowedOrigins map[string]bool
-	allowRedirects bool
-	auth           repoAuthInput
-	transport      *http.Transport
-	httpClient     *http.Client
-	lastHTTPStatus int
+	base              *url.URL
+	sameOrigin        string
+	allowedOrigins    map[string]bool
+	allowRedirects    bool
+	auth              repoAuthInput
+	transport         *http.Transport
+	httpClient        *http.Client
+	crossOriginTr     *http.Transport
+	crossOriginClient *http.Client
+	lastHTTPStatus    int
 }
 
 func canonicalOrigin(u *url.URL) string {
@@ -94,13 +99,26 @@ func newRepoClient(conn repositoryConnectionInput) (*repoClient, error) {
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if conn.CACertificatePEM != "" {
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: conn.InsecureSkipVerify, //nolint:gosec // explicit opt-in by caller
+	}
+	if !conn.InsecureSkipVerify && conn.CACertificatePEM != "" {
 		pool, err := parseExplicitCertPool(conn.CACertificatePEM)
 		if err != nil {
 			return nil, errors.New("invalid repository caCertificatePem")
 		}
 		tlsCfg.RootCAs = pool
+	}
+	if conn.ClientCertPEM != "" || conn.ClientKeyPEM != "" {
+		if conn.ClientCertPEM == "" || conn.ClientKeyPEM == "" {
+			return nil, errors.New("both clientCertificatePem and clientKeyPem are required for repository mTLS")
+		}
+		cert, err := tls.X509KeyPair([]byte(conn.ClientCertPEM), []byte(conn.ClientKeyPEM))
+		if err != nil {
+			return nil, errors.New("invalid repository mTLS client certificate or key")
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
 
 	var proxyFunc func(*http.Request) (*url.URL, error)
@@ -134,12 +152,32 @@ func newRepoClient(conn repositoryConnectionInput) (*repoClient, error) {
 	tr := &http.Transport{
 		Proxy:                  proxyFunc,
 		DialContext:            (&net.Dialer{Timeout: min(timeout, 30*time.Second), KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:      true,
 		TLSClientConfig:        tlsCfg,
 		TLSHandshakeTimeout:    min(timeout, 15*time.Second),
 		ResponseHeaderTimeout:  timeout,
 		MaxIdleConns:           8,
 		MaxIdleConnsPerHost:    8,
 		MaxResponseHeaderBytes: 64 << 10,
+	}
+	// Separate transport without client certificates so cross-origin redirects
+	// (e.g., CDN/object storage) never receive the repository's mTLS identity.
+	crossTLS := tlsCfg.Clone()
+	crossTLS.Certificates = nil
+	crossTLS.GetClientCertificate = nil
+	crossTr := &http.Transport{
+		Proxy:                  proxyFunc,
+		DialContext:            (&net.Dialer{Timeout: min(timeout, 30*time.Second), KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:      true,
+		TLSClientConfig:        crossTLS,
+		TLSHandshakeTimeout:    min(timeout, 15*time.Second),
+		ResponseHeaderTimeout:  timeout,
+		MaxIdleConns:           8,
+		MaxIdleConnsPerHost:    8,
+		MaxResponseHeaderBytes: 64 << 10,
+	}
+	noAutoRedirect := func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse // handled explicitly in rc.get() for origin & credential safety
 	}
 	rc := &repoClient{
 		base:           u,
@@ -148,19 +186,26 @@ func newRepoClient(conn repositoryConnectionInput) (*repoClient, error) {
 		allowRedirects: allowRedirects,
 		auth:           conn.Auth,
 		transport:      tr,
+		crossOriginTr:  crossTr,
 	}
 	rc.httpClient = &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse // handled explicitly in rc.get() for origin & credential safety
-		},
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: noAutoRedirect,
+	}
+	rc.crossOriginClient = &http.Client{
+		Timeout:       timeout,
+		Transport:     crossTr,
+		CheckRedirect: noAutoRedirect,
 	}
 	return rc, nil
 }
 
 func (rc *repoClient) close() {
 	rc.transport.CloseIdleConnections()
+	if rc.crossOriginTr != nil {
+		rc.crossOriginTr.CloseIdleConnections()
+	}
 }
 
 func (rc *repoClient) attachAuth(req *http.Request, target *url.URL) {
@@ -200,10 +245,12 @@ func (rc *repoClient) get(ctx context.Context, rawURL string, maxBytes int64) ([
 		}
 		req.Header.Set("User-Agent", "helm-sdk-java")
 		req.Header.Set("Accept-Encoding", "gzip, identity")
-		if hop == 0 || origin == rc.sameOrigin {
+		client := rc.crossOriginClient
+		if origin == rc.sameOrigin {
 			rc.attachAuth(req, u)
+			client = rc.httpClient
 		}
-		resp, err := rc.httpClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -356,6 +403,9 @@ func handleSearchRepository(ctx context.Context, raw json.RawMessage) envelope {
 	var req searchRepoRequest
 	if err := strictDecode(raw, &req); err != nil {
 		return fail("INVALID_REQUEST", "Invalid searchRepositoryCharts request.")
+	}
+	if req.Limit < 0 || req.Offset < 0 {
+		return fail("INVALID_REQUEST", "searchRepositoryCharts limit and offset must be >= 0.")
 	}
 	rc, err := newRepoClient(req.Connection)
 	if err != nil {
@@ -534,6 +584,17 @@ func resolveChartDownloadURL(base *url.URL, rawRef string) (string, error) {
 	return resolved.String(), nil
 }
 
+func resolveProvenanceURL(chartURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(chartURL))
+	if err != nil || u.Host == "" {
+		return "", errors.New("invalid chart url for provenance")
+	}
+	u.Path += ".prov"
+	u.RawPath = ""
+	u.Fragment = ""
+	return u.String(), nil
+}
+
 func handlePullRepository(ctx context.Context, raw json.RawMessage) envelope {
 	var req pullRepoRequest
 	if err := strictDecode(raw, &req); err != nil {
@@ -586,6 +647,8 @@ func handlePullRepository(ctx context.Context, raw json.RawMessage) envelope {
 			}
 			continue
 		}
+		// Intentionally fail-closed on digest mismatch or corrupt archive rather than
+		// silently falling back to another mirror after receiving tampered bytes.
 		captured, err := readChartArchiveBytes(ctx, archiveBytes, effectivePin)
 		if err != nil {
 			if errors.Is(err, errDigestMismatch) {
@@ -613,7 +676,11 @@ func handlePullRepository(ctx context.Context, raw json.RawMessage) envelope {
 			},
 		}
 		if req.FetchProvenance {
-			provBytes, pStatus, perr := rc.get(ctx, targetURL+".prov", ociProvMaxBytes)
+			provURL, uerr := resolveProvenanceURL(targetURL)
+			if uerr != nil {
+				return fail("INVALID_REQUEST", "Could not derive provenance URL for chart archive.")
+			}
+			provBytes, pStatus, perr := rc.get(ctx, provURL, ociProvMaxBytes)
 			if perr != nil {
 				if pStatus == http.StatusNotFound {
 					return fail("PROVENANCE_VERIFICATION_FAILED", "Provenance file (.prov) was not found alongside the chart archive.")
@@ -628,28 +695,47 @@ func handlePullRepository(ctx context.Context, raw json.RawMessage) envelope {
 	return repoErrorEnvelope(lastErr, lastStatus)
 }
 
+type depPullError struct {
+	apiErr *apiError
+}
+
+func (e *depPullError) Error() string {
+	if e == nil || e.apiErr == nil {
+		return "dependency pull failed"
+	}
+	return e.apiErr.Message
+}
+
 func pullChartArchiveFromRepo(ctx context.Context, conn repositoryConnectionInput, chartName, versionConstraint string) ([]byte, *v2.Chart, string, error) {
-	rawReq, _ := json.Marshal(pullRepoRequest{
+	rawReq, merr := json.Marshal(pullRepoRequest{
 		Connection: conn,
 		ChartName:  chartName,
 		Version:    versionConstraint,
 	})
+	if merr != nil {
+		return nil, nil, "", &depPullError{apiErr: &apiError{Code: "INTERNAL_ERROR", Message: "Could not encode repository dependency request."}}
+	}
 	env := handlePullRepository(ctx, rawReq)
 	if !env.OK {
-		msg := "repository dependency pull failed"
-		if env.Error != nil && env.Error.Message != "" {
-			msg = env.Error.Message
+		if env.Error != nil {
+			cp := *env.Error
+			return nil, nil, "", &depPullError{apiErr: &cp}
 		}
-		return nil, nil, "", errors.New(msg)
+		return nil, nil, "", &depPullError{apiErr: &apiError{Code: "REPOSITORY_UNAVAILABLE", Message: "repository dependency pull failed"}}
 	}
-	pulled := env.Result.(pullRepoResult)
+	pulled, ok := env.Result.(pullRepoResult)
+	if !ok {
+		return nil, nil, "", &depPullError{apiErr: &apiError{Code: "INTERNAL_ERROR", Message: "Unexpected repository pull result."}}
+	}
 	captured, err := readChartArchiveBytes(ctx, pulled.Archive.Archive, pulled.Archive.SHA256)
 	if err != nil {
-		return nil, nil, "", err
+		e := chartErrorEnvelope(err)
+		return nil, nil, "", &depPullError{apiErr: e.Error}
 	}
 	ch, err := loadChartFromCaptured(captured)
 	if err != nil {
-		return nil, nil, "", err
+		e := chartErrorEnvelope(err)
+		return nil, nil, "", &depPullError{apiErr: e.Error}
 	}
 	return pulled.Archive.Archive, ch, pulled.Archive.SHA256, nil
 }

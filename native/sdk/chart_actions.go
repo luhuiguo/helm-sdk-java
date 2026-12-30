@@ -25,6 +25,7 @@ import (
 	"helm.sh/helm/v4/pkg/chart/v2/loader"
 	v2util "helm.sh/helm/v4/pkg/chart/v2/util"
 	"helm.sh/helm/v4/pkg/engine"
+	v1release "helm.sh/helm/v4/pkg/release/v1"
 	releaseutil "helm.sh/helm/v4/pkg/release/v1/util"
 	"sigs.k8s.io/yaml"
 )
@@ -48,12 +49,103 @@ type chartFileDTO struct {
 	Text string `json:"text"`
 }
 
+type chartMaintainerDTO struct {
+	Name  string `json:"name,omitempty"`
+	Email string `json:"email,omitempty"`
+	URL   string `json:"url,omitempty"`
+}
+
+type chartDependencyDTO struct {
+	Name       string   `json:"name"`
+	Version    string   `json:"version,omitempty"`
+	Repository string   `json:"repository,omitempty"`
+	Alias      string   `json:"alias,omitempty"`
+	Condition  string   `json:"condition,omitempty"`
+	Tags       []string `json:"tags,omitempty"`
+	Enabled    *bool    `json:"enabled,omitempty"`
+}
+
+type chartMetadataDTO struct {
+	APIVersion   string               `json:"apiVersion,omitempty"`
+	Name         string               `json:"name"`
+	Version      string               `json:"version"`
+	AppVersion   string               `json:"appVersion,omitempty"`
+	Type         string               `json:"type,omitempty"`
+	Description  string               `json:"description,omitempty"`
+	Home         string               `json:"home,omitempty"`
+	Icon         string               `json:"icon,omitempty"`
+	KubeVersion  string               `json:"kubeVersion,omitempty"`
+	Deprecated   bool                 `json:"deprecated,omitempty"`
+	Keywords     []string             `json:"keywords,omitempty"`
+	Sources      []string             `json:"sources,omitempty"`
+	Annotations  map[string]string    `json:"annotations,omitempty"`
+	Maintainers  []chartMaintainerDTO `json:"maintainers,omitempty"`
+	Dependencies []chartDependencyDTO `json:"dependencies,omitempty"`
+}
+
 type showResult struct {
-	Section    string         `json:"section"`
-	ChartYAML  *string        `json:"chartYaml,omitempty"`
-	ValuesYAML *string        `json:"valuesYaml,omitempty"`
-	Readme     *chartFileDTO  `json:"readme,omitempty"`
-	CRDs       []chartFileDTO `json:"crds"`
+	Section    string            `json:"section"`
+	ChartYAML  *string           `json:"chartYaml,omitempty"`
+	Metadata   *chartMetadataDTO `json:"metadata,omitempty"`
+	ValuesYAML *string           `json:"valuesYaml,omitempty"`
+	Readme     *chartFileDTO     `json:"readme,omitempty"`
+	CRDs       []chartFileDTO    `json:"crds"`
+}
+
+func summarizeChartMetadata(m *v2.Metadata) *chartMetadataDTO {
+	if m == nil {
+		return nil
+	}
+	dto := &chartMetadataDTO{
+		APIVersion:  m.APIVersion,
+		Name:        m.Name,
+		Version:     m.Version,
+		AppVersion:  m.AppVersion,
+		Type:        m.Type,
+		Description: m.Description,
+		Home:        m.Home,
+		Icon:        m.Icon,
+		KubeVersion: m.KubeVersion,
+		Deprecated:  m.Deprecated,
+		Keywords:    slices.Clone(m.Keywords),
+		Sources:     slices.Clone(m.Sources),
+		Annotations: cloneStringMap(m.Annotations),
+	}
+	if len(m.Maintainers) > 0 {
+		dto.Maintainers = make([]chartMaintainerDTO, 0, len(m.Maintainers))
+		for _, mt := range m.Maintainers {
+			if mt == nil {
+				continue
+			}
+			dto.Maintainers = append(dto.Maintainers, chartMaintainerDTO{
+				Name:  mt.Name,
+				Email: mt.Email,
+				URL:   mt.URL,
+			})
+		}
+	}
+	if len(m.Dependencies) > 0 {
+		dto.Dependencies = make([]chartDependencyDTO, 0, len(m.Dependencies))
+		for _, d := range m.Dependencies {
+			if d == nil {
+				continue
+			}
+			dep := chartDependencyDTO{
+				Name:       d.Name,
+				Version:    d.Version,
+				Repository: d.Repository,
+				Alias:      d.Alias,
+				Condition:  d.Condition,
+				Tags:       slices.Clone(d.Tags),
+			}
+			if d.Enabled {
+				t := true
+				dep.Enabled = &t
+			}
+			dto.Dependencies = append(dto.Dependencies, dep)
+		}
+	}
+	return dto
 }
 
 func handleShow(ctx context.Context, raw json.RawMessage) envelope {
@@ -92,6 +184,7 @@ func handleShow(ctx context.Context, raw json.RawMessage) envelope {
 			return fail("OUTPUT_LIMIT", "Chart metadata exceeds show output limit.")
 		}
 		out.ChartYAML = &text
+		out.Metadata = summarizeChartMetadata(ch.Metadata)
 	}
 	if req.Section == "VALUES" || req.Section == "ALL" {
 		for _, f := range ch.Raw {
@@ -176,6 +269,7 @@ type templateRequest struct {
 	Strict               bool                    `json:"strict,omitempty"`
 	EnableDNS            bool                    `json:"enableDns,omitempty"`
 	SubNotes             bool                    `json:"subNotes,omitempty"`
+	SkipTests            bool                    `json:"skipTests,omitempty"`
 	ShowOnly             []string                `json:"showOnly,omitempty"`
 	Connection           *clusterConnectionInput `json:"connection,omitempty"`
 	PostRenderer         *postRendererSpec       `json:"postRenderer,omitempty"`
@@ -306,7 +400,11 @@ func handleTemplate(ctx context.Context, raw json.RawMessage) envelope {
 		return fail("CHART_INVALID", "Failed to process vendored chart dependencies.")
 	}
 	if !req.SkipSchemaValidation {
-		if err := chartutil.ValidateAgainstSchema(ch, vals); err != nil {
+		coalescedForSchema, cerr := chartutil.CoalesceValues(ch, vals)
+		if cerr != nil {
+			return fail("INVALID_VALUES", "Chart values could not be coalesced for rendering.")
+		}
+		if err := chartutil.ValidateAgainstSchema(ch, coalescedForSchema); err != nil {
 			return failDetails("SCHEMA_VALIDATION_FAILED", "Values failed chart JSON schema validation.", map[string]string{
 				"detail": sanitizeSchemaError(err),
 			})
@@ -319,7 +417,7 @@ func handleTemplate(ctx context.Context, raw json.RawMessage) envelope {
 		IsUpgrade: req.IsUpgrade,
 		Revision:  rev,
 	}
-	renderVals, err := chartutil.ToRenderValues(ch, vals, relOpts, caps)
+	renderVals, err := chartutil.ToRenderValuesWithSchemaValidation(ch, vals, relOpts, caps, true)
 	if err != nil {
 		return fail("INVALID_VALUES", "Chart values could not be coalesced for rendering.")
 	}
@@ -404,6 +502,9 @@ func handleTemplate(ctx context.Context, raw json.RawMessage) envelope {
 	}
 	hookDTOs := make([]templateHookDTO, 0, len(hooks))
 	for _, h := range hooks {
+		if req.SkipTests && isTestHookEvent(h.Events) {
+			continue
+		}
 		hookDTOs = append(hookDTOs, templateHookDTO{
 			Name:     h.Name,
 			Path:     h.Path,
@@ -437,10 +538,24 @@ func handleTemplate(ctx context.Context, raw json.RawMessage) envelope {
 	return okEnvelope(outRes)
 }
 
+func isTestHookEvent(events []v1release.HookEvent) bool {
+	return slices.Contains(events, v1release.HookTest)
+}
+
 func matchesShowOnly(renderedName string, showOnly []string) bool {
+	relWithoutRoot := renderedName
+	if _, after, ok := strings.Cut(renderedName, "/"); ok {
+		relWithoutRoot = after
+	}
 	for _, pattern := range showOnly {
 		clean := strings.TrimPrefix(strings.ReplaceAll(pattern, "\\", "/"), "./")
-		if renderedName == clean || strings.HasSuffix(renderedName, "/"+clean) {
+		if renderedName == clean || relWithoutRoot == clean || strings.HasSuffix(renderedName, "/"+clean) {
+			return true
+		}
+		if matched, err := path.Match(clean, renderedName); err == nil && matched {
+			return true
+		}
+		if matched, err := path.Match(clean, relWithoutRoot); err == nil && matched {
 			return true
 		}
 	}

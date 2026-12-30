@@ -6,6 +6,9 @@ import com.luhuiguo.helm.ChartFile;
 import com.luhuiguo.helm.ChartSource;
 import com.luhuiguo.helm.PackageResult;
 import com.luhuiguo.helm.ValuesInput;
+import com.luhuiguo.helm.chart.ChartDependency;
+import com.luhuiguo.helm.chart.ChartMaintainer;
+import com.luhuiguo.helm.chart.ChartMetadata;
 import com.luhuiguo.helm.chart.ImageRewriteRule;
 import com.luhuiguo.helm.chart.ManifestPatchRule;
 import com.luhuiguo.helm.chart.ManifestPatchTarget;
@@ -38,16 +41,13 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.node.ArrayNode;
-import tools.jackson.databind.node.ObjectNode;
 
 /** Shared wire encoders and decoders for core Helm domain models. */
 final class WireCodecs {
   private WireCodecs() {}
 
-  static ObjectNode encodeChartSource(ChartSource source) {
-    ObjectNode node = Protocol.objectNode();
+  static JsonObject encodeChartSource(ChartSource source) {
+    JsonObject node = Protocol.objectNode();
     node.put("type", source.kind().name());
     switch (source.kind()) {
       case DIRECTORY, ARCHIVE_PATH ->
@@ -63,11 +63,11 @@ final class WireCodecs {
     return node;
   }
 
-  static ObjectNode encodeValues(ValuesInput values) {
+  static JsonObject encodeValues(ValuesInput values) {
     if (values == null || values.isEmpty()) {
       return null;
     }
-    ObjectNode node = Protocol.objectNode();
+    JsonObject node = Protocol.objectNode();
     if (values.yamlDocuments().size() == 1) {
       node.put("yaml", values.yamlDocuments().get(0));
     } else if (!values.yamlDocuments().isEmpty()) {
@@ -79,19 +79,29 @@ final class WireCodecs {
     Protocol.putStringArray(node, "set", values.overrides());
     Protocol.putStringArray(node, "setString", values.stringOverrides());
     Protocol.putStringArray(node, "setJson", values.jsonOverrides());
+    if (!values.fileOverrides().isEmpty()) {
+      JsonArray files = Protocol.arrayNode();
+      for (Map.Entry<String, String> entry : values.fileOverrides().entrySet()) {
+        JsonObject item = Protocol.objectNode();
+        item.put("key", entry.getKey());
+        item.put("content", entry.getValue());
+        files.add(item);
+      }
+      node.set("setFiles", files);
+    }
     Protocol.putStringArray(node, "setLiteral", values.literalOverrides());
     return node;
   }
 
-  static ObjectNode encodeReleaseRef(ReleaseRef ref) {
-    ObjectNode node = Protocol.objectNode();
+  static JsonObject encodeReleaseRef(ReleaseRef ref) {
+    JsonObject node = Protocol.objectNode();
     node.put("namespace", ref.namespace());
     node.put("name", ref.name());
     return node;
   }
 
-  static ObjectNode encodeClusterConnection(ClusterConnection conn) {
-    ObjectNode node = Protocol.objectNode();
+  static JsonObject encodeClusterConnection(ClusterConnection conn) {
+    JsonObject node = Protocol.objectNode();
     conn.serverUrl().ifPresent(u -> node.put("serverUrl", u.toString()));
     conn.caCertificatePem().ifPresent(pem -> node.put("caCertificatePem", pem));
     if (conn.useSystemTrustStore()) {
@@ -125,13 +135,13 @@ final class WireCodecs {
     return node;
   }
 
-  private static ObjectNode encodeImpersonation(ClusterImpersonation imp) {
-    ObjectNode node = Protocol.objectNode();
+  private static JsonObject encodeImpersonation(ClusterImpersonation imp) {
+    JsonObject node = Protocol.objectNode();
     node.put("userName", imp.userName());
     imp.uid().ifPresent(u -> node.put("uid", u));
     Protocol.putStringArray(node, "groups", imp.groups());
     if (!imp.extra().isEmpty()) {
-      ObjectNode extraNode = Protocol.objectNode();
+      JsonObject extraNode = Protocol.objectNode();
       for (Map.Entry<String, List<String>> e : imp.extra().entrySet()) {
         Protocol.putStringArray(extraNode, e.getKey(), e.getValue());
       }
@@ -140,8 +150,8 @@ final class WireCodecs {
     return node;
   }
 
-  static ObjectNode encodePostRenderer(PostRenderer pr) {
-    ObjectNode node = Protocol.objectNode();
+  static JsonObject encodePostRenderer(PostRenderer pr) {
+    JsonObject node = Protocol.objectNode();
     node.put("strategy", pr.strategy().name());
     Protocol.putStringMap(node, "addLabels", pr.labels());
     Protocol.putStringMap(node, "addAnnotations", pr.annotations());
@@ -149,9 +159,9 @@ final class WireCodecs {
     Protocol.putStringMap(node, "addPodTemplateAnnotations", pr.podTemplateAnnotations());
     pr.imageRegistryPrefix().ifPresent(p -> node.put("imageRegistryPrefix", p));
     if (!pr.imageRewrites().isEmpty()) {
-      ArrayNode arr = Protocol.arrayNode();
+      JsonArray arr = Protocol.arrayNode();
       for (ImageRewriteRule rule : pr.imageRewrites()) {
-        ObjectNode item = Protocol.objectNode();
+        JsonObject item = Protocol.objectNode();
         item.put("fromPrefix", rule.fromPrefix());
         item.put("toPrefix", rule.toPrefix());
         arr.add(item);
@@ -167,12 +177,12 @@ final class WireCodecs {
     return node;
   }
 
-  private static ArrayNode encodePatchRules(List<ManifestPatchRule> rules) {
-    ArrayNode arr = Protocol.arrayNode();
+  private static JsonArray encodePatchRules(List<ManifestPatchRule> rules) {
+    JsonArray arr = Protocol.arrayNode();
     for (ManifestPatchRule rule : rules) {
-      ObjectNode item = Protocol.objectNode();
+      JsonObject item = Protocol.objectNode();
       ManifestPatchTarget t = rule.target();
-      ObjectNode targetNode = Protocol.objectNode();
+      JsonObject targetNode = Protocol.objectNode();
       t.apiVersion().ifPresent(v -> targetNode.put("apiVersion", v));
       t.kind().ifPresent(v -> targetNode.put("kind", v));
       t.namespace().ifPresent(v -> targetNode.put("namespace", v));
@@ -186,8 +196,8 @@ final class WireCodecs {
     return arr;
   }
 
-  static ObjectNode encodeGuardrails(GuardrailPolicy policy) {
-    ObjectNode node = Protocol.objectNode();
+  static JsonObject encodeGuardrails(GuardrailPolicy policy) {
+    JsonObject node = Protocol.objectNode();
     if (policy.requireSupportedKubeVersion()) {
       node.put("requireSupportedKubeVersion", true);
     }
@@ -214,11 +224,13 @@ final class WireCodecs {
     if (policy.requireHelmOwnership()) {
       node.put("requireHelmOwnership", true);
     }
+    Protocol.putStringArray(node, "forbiddenAnnotationKeys", policy.forbiddenAnnotationKeys());
+    Protocol.putStringArray(node, "forbiddenLabelKeys", policy.forbiddenLabelKeys());
     return node;
   }
 
-  static ObjectNode encodeRepoAuth(RepositoryAuthentication auth) {
-    ObjectNode node = Protocol.objectNode();
+  static JsonObject encodeRepoAuth(RepositoryAuthentication auth) {
+    JsonObject node = Protocol.objectNode();
     node.put("type", auth.kind().name());
     auth.username().ifPresent(u -> node.put("username", u));
     auth.password().ifPresent(p -> node.put("password", p));
@@ -226,17 +238,22 @@ final class WireCodecs {
     return node;
   }
 
-  static ObjectNode encodeRepositoryConnection(RepositoryConnection conn) {
-    ObjectNode node = Protocol.objectNode();
+  static JsonObject encodeRepositoryConnection(RepositoryConnection conn) {
+    JsonObject node = Protocol.objectNode();
     node.put("baseUrl", conn.baseUrl().toString());
     node.set("auth", encodeRepoAuth(conn.authentication()));
     conn.caCertificatePem().ifPresent(pem -> node.put("caCertificatePem", pem));
+    conn.clientCertificatePem().ifPresent(c -> node.put("clientCertificatePem", c));
+    conn.clientKeyPem().ifPresent(k -> node.put("clientKeyPem", k));
+    if (conn.insecureSkipVerify()) {
+      node.put("insecureSkipVerify", true);
+    }
     if (conn.allowInsecureHttp()) {
       node.put("allowInsecureHttp", true);
     }
     node.put("allowRedirects", conn.allowRedirects());
     if (!conn.allowedArtifactOrigins().isEmpty()) {
-      ArrayNode origins = Protocol.arrayNode();
+      JsonArray origins = Protocol.arrayNode();
       for (URI origin : conn.allowedArtifactOrigins()) {
         origins.add(origin.toString());
       }
@@ -247,19 +264,24 @@ final class WireCodecs {
     return node;
   }
 
-  static ObjectNode encodeOciConnection(OciRegistryConnection conn) {
-    ObjectNode node = Protocol.objectNode();
+  static JsonObject encodeOciConnection(OciRegistryConnection conn) {
+    JsonObject node = Protocol.objectNode();
     node.put("registryUrl", conn.registryUrl().toString());
     node.put("repository", conn.repository());
     node.set("auth", encodeRepoAuth(conn.authentication()));
     conn.caCertificatePem().ifPresent(pem -> node.put("caCertificatePem", pem));
+    conn.clientCertificatePem().ifPresent(c -> node.put("clientCertificatePem", c));
+    conn.clientKeyPem().ifPresent(k -> node.put("clientKeyPem", k));
+    if (conn.insecureSkipVerify()) {
+      node.put("insecureSkipVerify", true);
+    }
     conn.authRealm().ifPresent(r -> node.put("authRealm", r.toString()));
     if (conn.allowInsecureHttp()) {
       node.put("allowInsecureHttp", true);
     }
     node.put("allowBlobRedirects", conn.allowBlobRedirects());
     if (!conn.allowedBlobOrigins().isEmpty()) {
-      ArrayNode origins = Protocol.arrayNode();
+      JsonArray origins = Protocol.arrayNode();
       for (URI origin : conn.allowedBlobOrigins()) {
         origins.add(origin.toString());
       }
@@ -450,6 +472,56 @@ final class WireCodecs {
         Protocol.optionalText(node, "appVersion"),
         Protocol.optionalText(node, "description"),
         Protocol.optionalBoolean(node, "provenanceAvailable"),
-        Protocol.optionalText(node, "provenanceDigest"));
+        Protocol.optionalText(node, "provenanceDigest"),
+        Protocol.stringMap(node.get("annotations")));
+  }
+
+  static ChartMetadata decodeChartMetadata(JsonNode node) {
+    List<ChartMaintainer> maintainers = new ArrayList<>();
+    JsonNode mArr = node.get("maintainers");
+    if (mArr != null && mArr.isArray()) {
+      for (JsonNode m : mArr) {
+        maintainers.add(
+            new ChartMaintainer(
+                Protocol.optionalText(m, "name"),
+                Protocol.optionalText(m, "email"),
+                Protocol.optionalText(m, "url")));
+      }
+    }
+    List<ChartDependency> deps = new ArrayList<>();
+    JsonNode dArr = node.get("dependencies");
+    if (dArr != null && dArr.isArray()) {
+      for (JsonNode d : dArr) {
+        Optional<Boolean> enabled =
+            d.hasNonNull("enabled") && d.get("enabled").isBoolean()
+                ? Optional.of(d.get("enabled").asBoolean())
+                : Optional.empty();
+        deps.add(
+            new ChartDependency(
+                Protocol.requiredText(d, "name"),
+                Protocol.optionalText(d, "version"),
+                Protocol.optionalText(d, "repository"),
+                Protocol.optionalText(d, "alias"),
+                Protocol.optionalText(d, "condition"),
+                Protocol.stringList(d.get("tags")),
+                enabled));
+      }
+    }
+    return new ChartMetadata(
+        Protocol.optionalText(node, "apiVersion").orElse(""),
+        Protocol.requiredText(node, "name"),
+        Protocol.requiredText(node, "version"),
+        Protocol.optionalText(node, "appVersion"),
+        Protocol.optionalText(node, "type"),
+        Protocol.optionalText(node, "description"),
+        Protocol.optionalText(node, "home"),
+        Protocol.optionalText(node, "icon"),
+        Protocol.optionalText(node, "kubeVersion"),
+        Protocol.optionalBoolean(node, "deprecated"),
+        Protocol.stringList(node.get("keywords")),
+        Protocol.stringList(node.get("sources")),
+        Protocol.stringMap(node.get("annotations")),
+        maintainers,
+        deps);
   }
 }

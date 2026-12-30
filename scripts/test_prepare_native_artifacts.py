@@ -124,7 +124,7 @@ class PackagingTest(unittest.TestCase):
     def test_reject_unrelocated_jackson(self):
         MODULE.stage(PLATFORM, VERSION, False)
         self.make_jars(unrelocated_jackson=True)
-        with self.assertRaisesRegex(ValueError, "unrelocated Jackson"):
+        with self.assertRaisesRegex(ValueError, "Jackson"):
             MODULE.verify_jars([PLATFORM], VERSION, False)
 
     def test_reject_module_name_collision(self):

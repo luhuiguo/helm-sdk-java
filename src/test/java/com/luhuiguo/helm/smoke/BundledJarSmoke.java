@@ -45,8 +45,8 @@ import java.util.regex.Pattern;
 
 /**
  * Standalone external-package consumer smoke verifier for packaged Maven core + native companion
- * JARs (with zero external runtime dependencies, validating shaded Jackson 3, bundled native
- * loading, Windows cache reuse, and both classpath and JPMS module-path execution).
+ * JARs (with zero external runtime dependencies, validating the internal RFC 8259 JSON codec,
+ * bundled native loading, Windows cache reuse, and both classpath and JPMS module-path execution).
  */
 public final class BundledJarSmoke {
   private BundledJarSmoke() {}
@@ -63,7 +63,7 @@ public final class BundledJarSmoke {
     require("v4.3.3".equals(helm.version().helmVersion()), "Unexpected Helm version");
     HelmCapabilities caps = helm.capabilities();
     require(caps.abiVersion() == 1, "Expected ABI version 1");
-    require(caps.operations().size() == 45, "Expected 45 operations");
+    require(caps.operations().size() == 46, "Expected 46 operations");
 
     Path tmp = Files.createTempDirectory("helm-sdk-jar-smoke-");
     try {
@@ -74,9 +74,11 @@ public final class BundledJarSmoke {
                   PackageRequest.builder(chartDir).sourceDateEpochSeconds(1700000000L).build());
       ChartSource mem = ChartSource.fromPackage(pkg);
 
+      var showRes = helm.charts().show(ShowRequest.of(mem, ShowSection.CHART));
+      require(showRes.chartYaml().isPresent(), "show failed");
       require(
-          helm.charts().show(ShowRequest.of(mem, ShowSection.CHART)).chartYaml().isPresent(),
-          "show failed");
+          showRes.metadata().isPresent() && "smoke".equals(showRes.metadata().orElseThrow().name()),
+          "show structured metadata failed");
       TemplateResult rendered =
           helm.charts()
               .template(

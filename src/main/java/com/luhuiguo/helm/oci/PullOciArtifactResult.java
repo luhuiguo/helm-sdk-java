@@ -17,9 +17,10 @@ public final class PullOciArtifactResult {
   private final String payloadSha256;
   private final long size;
   private final Map<String, String> annotations;
+  private final String subjectDigest;
 
   /**
-   * Constructs a pull artifact result with defensive copying.
+   * Source-compatible constructor matching {@code 0.1.0} with no subject digest.
    *
    * @param reference requested tag or digest
    * @param manifestDigest verified OCI manifest digest
@@ -39,6 +40,41 @@ public final class PullOciArtifactResult {
       String payloadSha256,
       long size,
       Map<String, String> annotations) {
+    this(
+        reference,
+        manifestDigest,
+        artifactType,
+        mediaType,
+        payload,
+        payloadSha256,
+        size,
+        annotations,
+        null);
+  }
+
+  /**
+   * Constructs a pull artifact result with defensive copying.
+   *
+   * @param reference requested tag or digest
+   * @param manifestDigest verified OCI manifest digest
+   * @param artifactType optional OCI artifactType
+   * @param mediaType payload layer media type
+   * @param payload raw payload bytes
+   * @param payloadSha256 lower-case hex SHA-256 of payload
+   * @param size payload byte length
+   * @param annotations manifest annotations
+   * @param subjectDigest optional OCI 1.1 subject manifest digest
+   */
+  public PullOciArtifactResult(
+      String reference,
+      String manifestDigest,
+      String artifactType,
+      String mediaType,
+      byte[] payload,
+      String payloadSha256,
+      long size,
+      Map<String, String> annotations,
+      String subjectDigest) {
     this.reference = Objects.requireNonNull(reference, "reference");
     this.manifestDigest = Objects.requireNonNull(manifestDigest, "manifestDigest");
     this.artifactType = artifactType;
@@ -47,6 +83,7 @@ public final class PullOciArtifactResult {
     this.payloadSha256 = Objects.requireNonNull(payloadSha256, "payloadSha256");
     this.size = size;
     this.annotations = Map.copyOf(Objects.requireNonNull(annotations, "annotations"));
+    this.subjectDigest = subjectDigest;
   }
 
   /**
@@ -121,6 +158,15 @@ public final class PullOciArtifactResult {
     return annotations;
   }
 
+  /**
+   * Optional OCI 1.1 subject manifest digest this artifact refers to.
+   *
+   * @return optional subject digest
+   */
+  public Optional<String> subjectDigest() {
+    return Optional.ofNullable(subjectDigest);
+  }
+
   @Override
   public boolean equals(Object obj) {
     if (this == obj) {
@@ -136,14 +182,22 @@ public final class PullOciArtifactResult {
         && mediaType.equals(other.mediaType)
         && Arrays.equals(payload, other.payload)
         && payloadSha256.equals(other.payloadSha256)
-        && annotations.equals(other.annotations);
+        && annotations.equals(other.annotations)
+        && Objects.equals(subjectDigest, other.subjectDigest);
   }
 
   @Override
   public int hashCode() {
     int h =
         Objects.hash(
-            reference, manifestDigest, artifactType, mediaType, payloadSha256, size, annotations);
+            reference,
+            manifestDigest,
+            artifactType,
+            mediaType,
+            payloadSha256,
+            size,
+            annotations,
+            subjectDigest);
     return 31 * h + Arrays.hashCode(payload);
   }
 

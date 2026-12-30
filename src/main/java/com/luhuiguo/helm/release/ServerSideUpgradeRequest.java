@@ -16,6 +16,8 @@ public final class ServerSideUpgradeRequest {
   private final String expectedPlanSha256;
   private final WaitStrategy waitStrategy;
   private final boolean waitForJobs;
+  private final boolean rollbackOnFailure;
+  private final boolean cleanupOnFail;
   private final int maxHistory;
   private final String description;
   private final Map<String, String> labels;
@@ -32,6 +34,8 @@ public final class ServerSideUpgradeRequest {
     }
     this.waitStrategy = b.waitStrategy == null ? WaitStrategy.HOOK_ONLY : b.waitStrategy;
     this.waitForJobs = b.waitForJobs;
+    this.rollbackOnFailure = b.rollbackOnFailure;
+    this.cleanupOnFail = b.cleanupOnFail;
     this.maxHistory = b.maxHistory;
     this.description = b.description;
     this.labels = Map.copyOf(b.labels);
@@ -86,6 +90,26 @@ public final class ServerSideUpgradeRequest {
   }
 
   /**
+   * Automatically rolls back to the previous release on failure. Per official Helm v4 semantics,
+   * enabling {@code rollbackOnFailure} promotes {@link WaitStrategy#HOOK_ONLY} to {@link
+   * WaitStrategy#WATCHER}.
+   *
+   * @return flag
+   */
+  public boolean rollbackOnFailure() {
+    return rollbackOnFailure;
+  }
+
+  /**
+   * Deletes newly created resources if the Server-Side Apply upgrade fails.
+   *
+   * @return flag
+   */
+  public boolean cleanupOnFail() {
+    return cleanupOnFail;
+  }
+
+  /**
    * Maximum release history revisions retained.
    *
    * @return max history
@@ -121,6 +145,8 @@ public final class ServerSideUpgradeRequest {
       return false;
     }
     return waitForJobs == other.waitForJobs
+        && rollbackOnFailure == other.rollbackOnFailure
+        && cleanupOnFail == other.cleanupOnFail
         && maxHistory == other.maxHistory
         && preview.equals(other.preview)
         && expectedPlanSha256.equals(other.expectedPlanSha256)
@@ -132,7 +158,15 @@ public final class ServerSideUpgradeRequest {
   @Override
   public int hashCode() {
     return Objects.hash(
-        preview, expectedPlanSha256, waitStrategy, waitForJobs, maxHistory, description, labels);
+        preview,
+        expectedPlanSha256,
+        waitStrategy,
+        waitForJobs,
+        rollbackOnFailure,
+        cleanupOnFail,
+        maxHistory,
+        description,
+        labels);
   }
 
   /** Fluent builder for {@link ServerSideUpgradeRequest}. */
@@ -141,6 +175,8 @@ public final class ServerSideUpgradeRequest {
     private final String expectedPlanSha256;
     private WaitStrategy waitStrategy = WaitStrategy.HOOK_ONLY;
     private boolean waitForJobs;
+    private boolean rollbackOnFailure;
+    private boolean cleanupOnFail;
     private int maxHistory;
     private String description;
     private final Map<String, String> labels = new LinkedHashMap<>();
@@ -169,6 +205,29 @@ public final class ServerSideUpgradeRequest {
      */
     public Builder waitForJobs(boolean waitForJobs) {
       this.waitForJobs = waitForJobs;
+      return this;
+    }
+
+    /**
+     * Automatically rolls back to the previous revision if the upgrade fails. Promotes {@link
+     * WaitStrategy#HOOK_ONLY} to {@link WaitStrategy#WATCHER} per official Helm v4 semantics.
+     *
+     * @param rollbackOnFailure flag
+     * @return this builder
+     */
+    public Builder rollbackOnFailure(boolean rollbackOnFailure) {
+      this.rollbackOnFailure = rollbackOnFailure;
+      return this;
+    }
+
+    /**
+     * Deletes newly created resources if the upgrade fails.
+     *
+     * @param cleanupOnFail flag
+     * @return this builder
+     */
+    public Builder cleanupOnFail(boolean cleanupOnFail) {
+      this.cleanupOnFail = cleanupOnFail;
       return this;
     }
 

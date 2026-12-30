@@ -4,6 +4,7 @@ package com.luhuiguo.helm.release;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /**
  * Request to roll back a Helm release to a prior revision ({@code targetRevision=0} rolls back to
@@ -13,6 +14,7 @@ public final class RollbackRequest {
   private final ReleaseRef release;
   private final int targetRevision;
   private final ServerSideApplyMode serverSideApply;
+  private final String fieldManager;
   private final boolean forceConflicts;
   private final boolean forceReplace;
   private final boolean cleanupOnFail;
@@ -34,6 +36,7 @@ public final class RollbackRequest {
     }
     this.targetRevision = b.targetRevision;
     this.serverSideApply = b.serverSideApply == null ? ServerSideApplyMode.AUTO : b.serverSideApply;
+    this.fieldManager = b.fieldManager;
     this.forceConflicts = b.forceConflicts;
     this.forceReplace = b.forceReplace;
     this.cleanupOnFail = b.cleanupOnFail;
@@ -82,6 +85,15 @@ public final class RollbackRequest {
    */
   public ServerSideApplyMode serverSideApply() {
     return serverSideApply;
+  }
+
+  /**
+   * Optional Server-Side Apply field manager name (defaults to {@code helm}).
+   *
+   * @return optional field manager
+   */
+  public Optional<String> fieldManager() {
+    return Optional.ofNullable(fieldManager);
   }
 
   /**
@@ -191,6 +203,7 @@ public final class RollbackRequest {
         && waitForJobs == other.waitForJobs
         && release.equals(other.release)
         && serverSideApply == other.serverSideApply
+        && Objects.equals(fieldManager, other.fieldManager)
         && waitStrategy == other.waitStrategy
         && Objects.equals(description, other.description)
         && dryRunStrategy == other.dryRunStrategy
@@ -203,6 +216,7 @@ public final class RollbackRequest {
         release,
         targetRevision,
         serverSideApply,
+        fieldManager,
         forceConflicts,
         forceReplace,
         cleanupOnFail,
@@ -220,6 +234,7 @@ public final class RollbackRequest {
     private final ReleaseRef release;
     private final int targetRevision;
     private ServerSideApplyMode serverSideApply = ServerSideApplyMode.AUTO;
+    private String fieldManager;
     private boolean forceConflicts;
     private boolean forceReplace;
     private boolean cleanupOnFail;
@@ -244,6 +259,17 @@ public final class RollbackRequest {
      */
     public Builder serverSideApply(ServerSideApplyMode serverSideApply) {
       this.serverSideApply = Objects.requireNonNull(serverSideApply, "serverSideApply");
+      return this;
+    }
+
+    /**
+     * Sets the Server-Side Apply field manager identity (defaults to {@code helm}).
+     *
+     * @param fieldManager field manager string
+     * @return this builder
+     */
+    public Builder fieldManager(String fieldManager) {
+      this.fieldManager = fieldManager;
       return this;
     }
 
@@ -347,13 +373,36 @@ public final class RollbackRequest {
     }
 
     /**
-     * Attaches an optional compliance guardrail policy.
+     * Replaces or clears ({@code null}) the optional compliance guardrail policy.
      *
-     * @param guardrails policy
+     * @param guardrails policy, or {@code null} to clear
      * @return this builder
      */
     public Builder guardrails(GuardrailPolicy guardrails) {
       this.guardrails = guardrails;
+      return this;
+    }
+
+    /**
+     * Incrementally modifies the optional compliance guardrail policy starting from the current
+     * {@link GuardrailPolicy} snapshot (or a default builder if none has been configured).
+     *
+     * @param configurer guardrail policy builder operator that must return the supplied builder
+     *     instance
+     * @return this builder
+     */
+    public Builder configureGuardrails(UnaryOperator<GuardrailPolicy.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      GuardrailPolicy.Builder builder =
+          this.guardrails == null ? GuardrailPolicy.builder() : this.guardrails.toBuilder();
+      GuardrailPolicy.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use guardrails(...) to replace"
+                + " it");
+      }
+      this.guardrails = updated.build();
       return this;
     }
 

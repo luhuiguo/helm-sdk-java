@@ -24,6 +24,9 @@ public final class OciRegistryConnection {
   private final String repository;
   private final RepositoryAuthentication authentication;
   private final String caCertificatePem;
+  private final String clientCertificatePem;
+  private final String clientKeyPem;
+  private final boolean insecureSkipVerify;
   private final URI authRealm;
   private final boolean allowInsecureHttp;
   private final boolean allowBlobRedirects;
@@ -32,13 +35,7 @@ public final class OciRegistryConnection {
   private final Duration timeout;
 
   private OciRegistryConnection(Builder b) {
-    this.registryUrl = Objects.requireNonNull(b.registryUrl, "registryUrl");
-    String scheme = registryUrl.getScheme();
-    if (!"https".equalsIgnoreCase(scheme)
-        && !("http".equalsIgnoreCase(scheme) && b.allowInsecureHttp)) {
-      throw new IllegalArgumentException(
-          "registryUrl must use https unless allowInsecureHttp(true) is set");
-    }
+    this.registryUrl = validateRegistryUri(b.registryUrl, "registryUrl", b.allowInsecureHttp);
     Objects.requireNonNull(b.repository, "repository");
     if (b.repository.isBlank()) {
       throw new IllegalArgumentException("repository must not be blank");
@@ -47,15 +44,78 @@ public final class OciRegistryConnection {
     this.authentication =
         b.authentication == null ? RepositoryAuthentication.anonymous() : b.authentication;
     this.caCertificatePem = b.caCertificatePem;
-    this.authRealm = b.authRealm;
+    boolean hasCert = b.clientCertificatePem != null && !b.clientCertificatePem.isBlank();
+    boolean hasKey = b.clientKeyPem != null && !b.clientKeyPem.isBlank();
+    if (hasCert != hasKey) {
+      throw new IllegalArgumentException(
+          "clientCertificatePem and clientKeyPem must be provided together");
+    }
+    this.clientCertificatePem = hasCert ? b.clientCertificatePem : null;
+    this.clientKeyPem = hasKey ? b.clientKeyPem : null;
+    this.insecureSkipVerify = b.insecureSkipVerify;
+    this.authRealm =
+        b.authRealm == null ? null : validateHttpsOriginOrEndpoint(b.authRealm, "authRealm");
     this.allowInsecureHttp = b.allowInsecureHttp;
     this.allowBlobRedirects = b.allowBlobRedirects;
+    for (URI origin : b.allowedBlobOrigins) {
+      validateHttpsOriginOrEndpoint(origin, "allowedBlobOrigins");
+    }
     this.allowedBlobOrigins = Set.copyOf(b.allowedBlobOrigins);
     this.proxyUrl = b.proxyUrl;
     this.timeout = b.timeout == null ? DEFAULT_TIMEOUT : b.timeout;
     if (this.timeout.toMillis() < 1 || this.timeout.compareTo(MAX_TIMEOUT) > 0) {
       throw new IllegalArgumentException("timeout must be 1ms..120s");
     }
+  }
+
+  private static URI validateRegistryUri(URI uri, String field, boolean allowInsecureHttp) {
+    Objects.requireNonNull(uri, field);
+    String scheme = uri.getScheme();
+    if (!"https".equalsIgnoreCase(scheme)
+        && !("http".equalsIgnoreCase(scheme) && allowInsecureHttp)) {
+      throw new IllegalArgumentException(
+          field + " must use https unless allowInsecureHttp(true) is set");
+    }
+    if (uri.getHost() == null || uri.getHost().isBlank()) {
+      throw new IllegalArgumentException(field + " must include a non-empty host");
+    }
+    if (uri.getRawUserInfo() != null) {
+      throw new IllegalArgumentException(
+          field + " must not embed userinfo credentials; use RepositoryAuthentication instead");
+    }
+    if (uri.getRawQuery() != null || uri.getRawFragment() != null) {
+      throw new IllegalArgumentException(field + " must not contain query or fragment components");
+    }
+    return uri;
+  }
+
+  private static URI validateHttpsOriginOrEndpoint(URI uri, String field) {
+    Objects.requireNonNull(uri, field);
+    if (!"https".equalsIgnoreCase(uri.getScheme())) {
+      throw new IllegalArgumentException(field + " must use https");
+    }
+    if (uri.getHost() == null || uri.getHost().isBlank()) {
+      throw new IllegalArgumentException(field + " must include a non-empty host");
+    }
+    if (uri.getRawUserInfo() != null) {
+      throw new IllegalArgumentException(field + " must not embed userinfo credentials");
+    }
+    if (uri.getRawFragment() != null) {
+      throw new IllegalArgumentException(field + " must not contain a fragment component");
+    }
+    return uri;
+  }
+
+  private static String safeUriSummary(URI uri) {
+    StringBuilder sb = new StringBuilder();
+    sb.append(uri.getScheme()).append("://").append(uri.getHost());
+    if (uri.getPort() != -1) {
+      sb.append(':').append(uri.getPort());
+    }
+    if (uri.getRawPath() != null) {
+      sb.append(uri.getRawPath());
+    }
+    return sb.toString();
   }
 
   /**
@@ -103,6 +163,33 @@ public final class OciRegistryConnection {
    */
   public Optional<String> caCertificatePem() {
     return Optional.ofNullable(caCertificatePem);
+  }
+
+  /**
+   * Returns optional mTLS client certificate PEM.
+   *
+   * @return optional client certificate PEM
+   */
+  public Optional<String> clientCertificatePem() {
+    return Optional.ofNullable(clientCertificatePem);
+  }
+
+  /**
+   * Returns optional mTLS client private key PEM.
+   *
+   * @return optional client key PEM
+   */
+  public Optional<String> clientKeyPem() {
+    return Optional.ofNullable(clientKeyPem);
+  }
+
+  /**
+   * Whether TLS server certificate verification is explicitly skipped (non-production/test only).
+   *
+   * @return insecureSkipVerify flag
+   */
+  public boolean insecureSkipVerify() {
+    return insecureSkipVerify;
   }
 
   /**
@@ -169,11 +256,14 @@ public final class OciRegistryConnection {
       return false;
     }
     return allowInsecureHttp == other.allowInsecureHttp
+        && insecureSkipVerify == other.insecureSkipVerify
         && allowBlobRedirects == other.allowBlobRedirects
         && registryUrl.equals(other.registryUrl)
         && repository.equals(other.repository)
         && authentication.equals(other.authentication)
         && Objects.equals(caCertificatePem, other.caCertificatePem)
+        && Objects.equals(clientCertificatePem, other.clientCertificatePem)
+        && Objects.equals(clientKeyPem, other.clientKeyPem)
         && Objects.equals(authRealm, other.authRealm)
         && allowedBlobOrigins.equals(other.allowedBlobOrigins)
         && Objects.equals(proxyUrl, other.proxyUrl)
@@ -187,6 +277,9 @@ public final class OciRegistryConnection {
         repository,
         authentication,
         caCertificatePem,
+        clientCertificatePem,
+        clientKeyPem,
+        insecureSkipVerify,
         authRealm,
         allowInsecureHttp,
         allowBlobRedirects,
@@ -198,7 +291,7 @@ public final class OciRegistryConnection {
   @Override
   public String toString() {
     return "OciRegistryConnection[registryUrl="
-        + registryUrl
+        + safeUriSummary(registryUrl)
         + ", repository="
         + repository
         + ", auth="
@@ -214,6 +307,9 @@ public final class OciRegistryConnection {
     private final String repository;
     private RepositoryAuthentication authentication = RepositoryAuthentication.anonymous();
     private String caCertificatePem;
+    private String clientCertificatePem;
+    private String clientKeyPem;
+    private boolean insecureSkipVerify;
     private URI authRealm;
     private boolean allowInsecureHttp;
     private boolean allowBlobRedirects = true;
@@ -245,6 +341,30 @@ public final class OciRegistryConnection {
      */
     public Builder caCertificatePem(String pem) {
       this.caCertificatePem = pem;
+      return this;
+    }
+
+    /**
+     * Configures mutual TLS (mTLS) client certificate and private key PEM material.
+     *
+     * @param certPem client certificate PEM
+     * @param keyPem client private key PEM
+     * @return this builder
+     */
+    public Builder clientCertificate(String certPem, String keyPem) {
+      this.clientCertificatePem = Objects.requireNonNull(certPem, "certPem");
+      this.clientKeyPem = Objects.requireNonNull(keyPem, "keyPem");
+      return this;
+    }
+
+    /**
+     * Explicitly skips TLS server certificate verification (test/isolated environments only).
+     *
+     * @param insecure flag
+     * @return this builder
+     */
+    public Builder insecureSkipVerify(boolean insecure) {
+      this.insecureSkipVerify = insecure;
       return this;
     }
 

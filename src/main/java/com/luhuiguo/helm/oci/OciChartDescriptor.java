@@ -2,6 +2,7 @@
 
 package com.luhuiguo.helm.oci;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -20,6 +21,7 @@ import java.util.Optional;
  * @param description optional chart description
  * @param provenanceAvailable whether the manifest declares a Helm provenance layer
  * @param provenanceDigest optional provenance layer digest
+ * @param annotations immutable map of OCI manifest annotations
  */
 public record OciChartDescriptor(
     String reference,
@@ -33,9 +35,55 @@ public record OciChartDescriptor(
     Optional<String> appVersion,
     Optional<String> description,
     boolean provenanceAvailable,
-    Optional<String> provenanceDigest) {
+    Optional<String> provenanceDigest,
+    Map<String, String> annotations) {
 
-  /** Validates required descriptor fields. */
+  /**
+   * Source-compatible constructor matching {@code 0.1.0} with an empty annotations map.
+   *
+   * @param reference resolved tag or digest reference
+   * @param manifestDigest canonical manifest digest
+   * @param configDigest canonical config digest
+   * @param archiveDigest canonical archive digest
+   * @param archiveSha256 archive SHA-256 hex
+   * @param archiveSize archive byte length
+   * @param chartName chart name
+   * @param chartVersion chart version
+   * @param appVersion optional app version
+   * @param description optional description
+   * @param provenanceAvailable whether provenance layer exists
+   * @param provenanceDigest optional provenance layer digest
+   */
+  public OciChartDescriptor(
+      String reference,
+      String manifestDigest,
+      String configDigest,
+      String archiveDigest,
+      String archiveSha256,
+      long archiveSize,
+      String chartName,
+      String chartVersion,
+      Optional<String> appVersion,
+      Optional<String> description,
+      boolean provenanceAvailable,
+      Optional<String> provenanceDigest) {
+    this(
+        reference,
+        manifestDigest,
+        configDigest,
+        archiveDigest,
+        archiveSha256,
+        archiveSize,
+        chartName,
+        chartVersion,
+        appVersion,
+        description,
+        provenanceAvailable,
+        provenanceDigest,
+        Map.of());
+  }
+
+  /** Validates required descriptor fields and copies annotations defensively. */
   public OciChartDescriptor {
     Objects.requireNonNull(reference, "reference");
     Objects.requireNonNull(manifestDigest, "manifestDigest");
@@ -47,5 +95,6 @@ public record OciChartDescriptor(
     Objects.requireNonNull(appVersion, "appVersion");
     Objects.requireNonNull(description, "description");
     Objects.requireNonNull(provenanceDigest, "provenanceDigest");
+    annotations = annotations == null ? Map.of() : Map.copyOf(annotations);
   }
 }

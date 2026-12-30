@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,6 @@ import (
 	"unicode/utf8"
 
 	"helm.sh/helm/v4/pkg/chart/common"
-	chartutil "helm.sh/helm/v4/pkg/chart/common/util"
 	"helm.sh/helm/v4/pkg/chart/loader/archive"
 	v2 "helm.sh/helm/v4/pkg/chart/v2"
 	"helm.sh/helm/v4/pkg/chart/v2/loader"
@@ -60,6 +60,12 @@ type chartInput struct {
 	SHA256        string `json:"sha256,omitempty"`
 }
 
+// setFileInput carries a bounded UTF-8 file value up to 2 MiB (equivalent to --set-file key=path).
+type setFileInput struct {
+	Key     string `json:"key"`
+	Content string `json:"content"`
+}
+
 // valuesInput unifies YAML strings, layered YAML documents, JSON maps, and Helm strvals overrides.
 type valuesInput struct {
 	YAML       string         `json:"yaml,omitempty"`
@@ -68,6 +74,7 @@ type valuesInput struct {
 	Set        []string       `json:"set,omitempty"`
 	SetString  []string       `json:"setString,omitempty"`
 	SetJSON    []string       `json:"setJson,omitempty"`
+	SetFiles   []setFileInput `json:"setFiles,omitempty"`
 	SetLiteral []string       `json:"setLiteral,omitempty"`
 }
 
@@ -597,8 +604,11 @@ func materializeChart(captured *capturedChart, dir string) error {
 	return nil
 }
 
-// resolveValues merges layered YAML strings, JSON map, and Helm strvals overrides
-// using official Helm CoalesceTables semantics (later sources override earlier ones).
+// resolveValues merges layered YAML strings, structured map values, and Helm strvals
+// overrides using official Helm v4.3.3 loader.MergeMaps and pkg/cli/values/options.go
+// precedence (YAML -> structured values map -> --set-json -> --set -> --set-string ->
+// --set-file -> --set-literal), preserving explicit null markers until chart defaults
+// are coalesced.
 func resolveValues(in *valuesInput) (map[string]any, error) {
 	if in == nil {
 		return map[string]any{}, nil
@@ -618,7 +628,7 @@ func resolveValues(in *valuesInput) (map[string]any, error) {
 		if err != nil {
 			return fmt.Errorf("%w: YAML mapping parse error", errInvalidValues)
 		}
-		merged = chartutil.CoalesceTables(parsed, merged)
+		merged = loader.MergeMaps(merged, parsed)
 		return nil
 	}
 
@@ -632,7 +642,22 @@ func resolveValues(in *valuesInput) (map[string]any, error) {
 	}
 	if len(in.Values) > 0 {
 		cloned := deepCloneMap(in.Values)
-		merged = chartutil.CoalesceTables(cloned, merged)
+		merged = loader.MergeMaps(merged, cloned)
+	}
+	for _, expr := range in.SetJSON {
+		if len(expr) > 256<<10 {
+			return nil, errChartLimit
+		}
+		trimmed := strings.TrimSpace(expr)
+		if strings.HasPrefix(trimmed, "{") {
+			var jsonMap map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &jsonMap); err != nil || jsonMap == nil {
+				return nil, fmt.Errorf("%w: invalid --set-json object", errInvalidValues)
+			}
+			merged = loader.MergeMaps(merged, jsonMap)
+		} else if err := strvals.ParseJSON(expr, merged); err != nil {
+			return nil, fmt.Errorf("%w: invalid --set-json expression", errInvalidValues)
+		}
 	}
 	for _, expr := range in.Set {
 		if len(expr) > 64<<10 {
@@ -650,12 +675,20 @@ func resolveValues(in *valuesInput) (map[string]any, error) {
 			return nil, fmt.Errorf("%w: invalid --set-string expression", errInvalidValues)
 		}
 	}
-	for _, expr := range in.SetJSON {
-		if len(expr) > 256<<10 {
+	totalSetFileBytes := 0
+	for _, entry := range in.SetFiles {
+		if strings.TrimSpace(entry.Key) == "" || len(entry.Key) > 4096 || strings.ContainsAny(entry.Key, "=\x00") {
+			return nil, fmt.Errorf("%w: invalid --set-file key", errInvalidValues)
+		}
+		if len(entry.Content) > maxValuesBytes {
 			return nil, errChartLimit
 		}
-		if err := strvals.ParseJSON(expr, merged); err != nil {
-			return nil, fmt.Errorf("%w: invalid --set-json expression", errInvalidValues)
+		totalSetFileBytes += len(entry.Key) + len(entry.Content)
+		if totalSetFileBytes > 8<<20 {
+			return nil, errChartLimit
+		}
+		if err := strvals.ParseLiteralInto(entry.Key+"="+entry.Content, merged); err != nil {
+			return nil, fmt.Errorf("%w: invalid --set-file entry", errInvalidValues)
 		}
 	}
 	for _, expr := range in.SetLiteral {

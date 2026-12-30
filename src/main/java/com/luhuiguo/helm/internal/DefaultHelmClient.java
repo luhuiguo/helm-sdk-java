@@ -13,6 +13,7 @@ import com.luhuiguo.helm.HelmLoadOptions;
 import com.luhuiguo.helm.HelmVersion;
 import com.luhuiguo.helm.PackageResult;
 import com.luhuiguo.helm.chart.ChartClient;
+import com.luhuiguo.helm.chart.ChartMetadata;
 import com.luhuiguo.helm.chart.CoalesceValuesRequest;
 import com.luhuiguo.helm.chart.CoalesceValuesResult;
 import com.luhuiguo.helm.chart.CreateChartRequest;
@@ -42,9 +43,12 @@ import com.luhuiguo.helm.dependency.DependencyRepositorySource;
 import com.luhuiguo.helm.dependency.DependencyRequest;
 import com.luhuiguo.helm.dependency.DependencyResult;
 import com.luhuiguo.helm.dependency.DependencyStatus;
+import com.luhuiguo.helm.oci.ListOciReferrersRequest;
 import com.luhuiguo.helm.oci.OciChartDescriptor;
 import com.luhuiguo.helm.oci.OciChartRequest;
 import com.luhuiguo.helm.oci.OciClient;
+import com.luhuiguo.helm.oci.OciReferrerDescriptor;
+import com.luhuiguo.helm.oci.OciReferrerListResult;
 import com.luhuiguo.helm.oci.OciRegistryConnection;
 import com.luhuiguo.helm.oci.OciTagListResult;
 import com.luhuiguo.helm.oci.PullAndVerifyOciChartRequest;
@@ -137,9 +141,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.node.ArrayNode;
-import tools.jackson.databind.node.ObjectNode;
 
 /** Default thread-safe implementation of {@link HelmClient} and its domain sub-clients. */
 public final class DefaultHelmClient implements HelmClient {
@@ -238,10 +239,16 @@ public final class DefaultHelmClient implements HelmClient {
 
   @Override
   public ClusterCapabilitiesResult clusterCapabilities(ClusterConnection connection) {
+    return clusterCapabilities(connection, null);
+  }
+
+  @Override
+  public ClusterCapabilitiesResult clusterCapabilities(
+      ClusterConnection connection, CancelToken cancelToken) {
     Objects.requireNonNull(connection, "connection");
-    ObjectNode req = Protocol.objectNode();
+    JsonObject req = Protocol.objectNode();
     req.set("connection", WireCodecs.encodeClusterConnection(connection));
-    JsonNode res = Protocol.call(transport, "clusterCapabilities", req, null);
+    JsonNode res = Protocol.call(transport, "clusterCapabilities", req, cancelToken);
     return new ClusterCapabilitiesResult(
         WireCodecs.decodeClusterVersion(res.get("cluster")),
         Protocol.stringList(res.get("apiVersions")));
@@ -262,10 +269,10 @@ public final class DefaultHelmClient implements HelmClient {
   public GenerateRepositoryIndexResult generateRepositoryIndex(
       GenerateRepositoryIndexRequest request) {
     Objects.requireNonNull(request, "request");
-    ObjectNode req = Protocol.objectNode();
-    ArrayNode charts = Protocol.arrayNode();
+    JsonObject req = Protocol.objectNode();
+    JsonArray charts = Protocol.arrayNode();
     for (IndexChartInput entry : request.charts()) {
-      ObjectNode item = Protocol.objectNode();
+      JsonObject item = Protocol.objectNode();
       item.set("chart", WireCodecs.encodeChartSource(entry.chart()));
       entry.fileName().ifPresent(fn -> item.put("fileName", fn));
       charts.add(item);
@@ -309,7 +316,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public ShowResult show(ShowRequest request) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("source", WireCodecs.encodeChartSource(request.source()));
       req.put("section", request.section().name());
       JsonNode res = Protocol.call(transport, "show", req, null);
@@ -317,12 +324,17 @@ public final class DefaultHelmClient implements HelmClient {
           res.hasNonNull("readme")
               ? Optional.of(WireCodecs.decodeChartFile(res.get("readme")))
               : Optional.empty();
+      Optional<ChartMetadata> metadata =
+          res.hasNonNull("metadata")
+              ? Optional.of(WireCodecs.decodeChartMetadata(res.get("metadata")))
+              : Optional.empty();
       return new ShowResult(
           ShowSection.valueOf(Protocol.requiredText(res, "section")),
           Protocol.optionalPreservingEmptyText(res, "chartYaml"),
           Protocol.optionalPreservingEmptyText(res, "valuesYaml"),
           readme,
-          WireCodecs.decodeChartFiles(res.get("crds")));
+          WireCodecs.decodeChartFiles(res.get("crds")),
+          metadata);
     }
 
     @Override
@@ -333,11 +345,11 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public TemplateResult template(TemplateRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("source", WireCodecs.encodeChartSource(request.source()));
       req.put("releaseName", request.releaseName());
       req.put("namespace", request.namespace());
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
@@ -363,6 +375,9 @@ public final class DefaultHelmClient implements HelmClient {
       }
       if (request.subNotes()) {
         req.put("subNotes", true);
+      }
+      if (request.skipTests()) {
+        req.put("skipTests", true);
       }
       Protocol.putStringArray(req, "showOnly", request.showOnly());
       request
@@ -400,7 +415,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public PackageResult packageChart(PackageRequest request) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.put("chartPath", HostPath.requireAbsoluteHostPath(request.chartPath(), "chartPath"));
       request.sourceDateEpochSeconds().ifPresent(s -> req.put("sourceDateEpochSeconds", s));
       request.version().ifPresent(v -> req.put("version", v));
@@ -412,10 +427,10 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public LintResult lint(LintRequest request) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("source", WireCodecs.encodeChartSource(request.source()));
       req.put("namespace", request.namespace());
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
@@ -446,9 +461,9 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public CoalesceValuesResult coalesceValues(CoalesceValuesRequest request) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("source", WireCodecs.encodeChartSource(request.source()));
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
@@ -460,9 +475,9 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public ValidateValuesResult validateValues(ValidateValuesRequest request) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("source", WireCodecs.encodeChartSource(request.source()));
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
@@ -476,7 +491,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public CreateChartResult createChart(CreateChartRequest request) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.put("name", request.name());
       request.version().ifPresent(v -> req.put("version", v));
       request.appVersion().ifPresent(a -> req.put("appVersion", a));
@@ -507,7 +522,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public ReleasePage list(ListReleasesRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       request.namespace().ifPresent(ns -> req.put("namespace", ns));
       if (request.isAllNamespaces()) {
@@ -516,7 +531,7 @@ public final class DefaultHelmClient implements HelmClient {
       request.filter().ifPresent(f -> req.put("filter", f));
       request.selector().ifPresent(s -> req.put("selector", s));
       if (!request.statuses().isEmpty()) {
-        ArrayNode statuses = Protocol.arrayNode();
+        JsonArray statuses = Protocol.arrayNode();
         for (ReleaseStatus st : request.statuses()) {
           statuses.add(st.name());
         }
@@ -540,7 +555,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public ReleasePage history(HistoryRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       if (request.max() > 0) {
@@ -608,7 +623,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public ReleaseValuesResult getValues(GetReleaseValuesRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       if (request.revision() > 0) {
@@ -620,13 +635,21 @@ public final class DefaultHelmClient implements HelmClient {
       ReleaseRef ref =
           new ReleaseRef(
               Protocol.requiredText(relNode, "namespace"), Protocol.requiredText(relNode, "name"));
+      JsonNode valuesNode = res.get("values");
+      Map<String, Object> valuesMap = Protocol.genericMap(valuesNode);
+      String valuesJson =
+          Protocol.optionalText(res, "valuesJson")
+              .orElseGet(() ->
+                  valuesNode != null && valuesNode.isObject()
+                      ? JsonCodec.writeString(valuesNode)
+                      : JsonCodec.writeGenericObject(valuesMap));
       return new ReleaseValuesResult(
           WireCodecs.decodeClusterVersion(res.get("cluster")),
           ref,
           Protocol.requiredInt(res, "revision"),
           ReleaseValuesMode.valueOf(Protocol.requiredText(res, "mode")),
-          Protocol.genericMap(res.get("values")),
-          Protocol.requiredText(res, "valuesJson"));
+          valuesMap,
+          valuesJson);
     }
 
     @Override
@@ -638,7 +661,7 @@ public final class DefaultHelmClient implements HelmClient {
     public ReleaseContentResult getContent(
         GetReleaseContentRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       if (request.revision() > 0) {
@@ -751,7 +774,7 @@ public final class DefaultHelmClient implements HelmClient {
     public DiffReleaseRevisionsResult diffRevisions(
         DiffReleaseRevisionsRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       req.put("fromRevision", request.fromRevision());
@@ -795,14 +818,14 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public InstallResult install(InstallRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
-      ObjectNode relNode = Protocol.objectNode();
+      JsonObject relNode = Protocol.objectNode();
       relNode.put("namespace", request.namespace());
       request.releaseName().ifPresent(n -> relNode.put("name", n));
       req.set("release", relNode);
       req.set("chart", WireCodecs.encodeChartSource(request.chart()));
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
@@ -811,6 +834,7 @@ public final class DefaultHelmClient implements HelmClient {
       putFlagIfTrue(req, "generateName", request.generateName());
       request.nameTemplate().ifPresent(t -> req.put("nameTemplate", t));
       request.serverSideApply().ifPresent(b -> req.put("serverSideApply", b));
+      request.fieldManager().ifPresent(fm -> req.put("fieldManager", fm));
       putFlagIfTrue(req, "forceConflicts", request.forceConflicts());
       putFlagIfTrue(req, "forceReplace", request.forceReplace());
       putFlagIfTrue(req, "takeOwnership", request.takeOwnership());
@@ -826,6 +850,7 @@ public final class DefaultHelmClient implements HelmClient {
       request.description().ifPresent(d -> req.put("description", d));
       Protocol.putStringMap(req, "labels", request.labels());
       req.put("dryRunStrategy", request.dryRunStrategy().name());
+      putFlagIfTrue(req, "hideSecret", request.hideSecret());
       request
           .postRenderer()
           .ifPresent(pr -> req.set("postRenderer", WireCodecs.encodePostRenderer(pr)));
@@ -837,7 +862,8 @@ public final class DefaultHelmClient implements HelmClient {
           WireCodecs.decodeReleaseSummary(res.get("release")),
           Protocol.optionalText(res, "chartSha256"),
           Protocol.requiredText(res, "manifestSha256"),
-          WireCodecs.decodeAppliedResources(res.get("resources")));
+          WireCodecs.decodeAppliedResources(res.get("resources")),
+          Protocol.optionalText(res, "notes"));
     }
 
     @Override
@@ -848,11 +874,11 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public UpgradeResult upgrade(UpgradeRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       req.set("chart", WireCodecs.encodeChartSource(request.chart()));
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
@@ -860,6 +886,7 @@ public final class DefaultHelmClient implements HelmClient {
       putFlagIfTrue(req, "createNamespace", request.createNamespace());
       req.put("valuesPolicy", request.valuesPolicy().name());
       req.put("serverSideApply", request.serverSideApply().name());
+      request.fieldManager().ifPresent(fm -> req.put("fieldManager", fm));
       putFlagIfTrue(req, "forceConflicts", request.forceConflicts());
       putFlagIfTrue(req, "forceReplace", request.forceReplace());
       putFlagIfTrue(req, "takeOwnership", request.takeOwnership());
@@ -879,6 +906,7 @@ public final class DefaultHelmClient implements HelmClient {
       request.description().ifPresent(d -> req.put("description", d));
       Protocol.putStringMap(req, "labels", request.labels());
       req.put("dryRunStrategy", request.dryRunStrategy().name());
+      putFlagIfTrue(req, "hideSecret", request.hideSecret());
       request
           .postRenderer()
           .ifPresent(pr -> req.set("postRenderer", WireCodecs.encodePostRenderer(pr)));
@@ -895,7 +923,8 @@ public final class DefaultHelmClient implements HelmClient {
           WireCodecs.decodeReleaseSummary(res.get("release")),
           Protocol.optionalText(res, "chartSha256"),
           Protocol.requiredText(res, "manifestSha256"),
-          WireCodecs.decodeAppliedResources(res.get("resources")));
+          WireCodecs.decodeAppliedResources(res.get("resources")),
+          Protocol.optionalText(res, "notes"));
     }
 
     @Override
@@ -906,11 +935,12 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public RollbackResult rollback(RollbackRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       req.put("targetRevision", request.targetRevision());
       req.put("serverSideApply", request.serverSideApply().name());
+      request.fieldManager().ifPresent(fm -> req.put("fieldManager", fm));
       putFlagIfTrue(req, "forceConflicts", request.forceConflicts());
       putFlagIfTrue(req, "forceReplace", request.forceReplace());
       putFlagIfTrue(req, "cleanupOnFail", request.cleanupOnFail());
@@ -942,7 +972,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public UninstallResult uninstall(UninstallRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       putFlagIfTrue(req, "keepHistory", request.keepHistory());
@@ -974,11 +1004,11 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public ReleaseTestResult test(ReleaseTestRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       if (!request.filters().isEmpty()) {
-        ObjectNode fNode = Protocol.objectNode();
+        JsonObject fNode = Protocol.objectNode();
         for (Map.Entry<String, List<String>> e : request.filters().entrySet()) {
           Protocol.putStringArray(fNode, e.getKey(), e.getValue());
         }
@@ -1016,17 +1046,24 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public PreviewResult previewInstall(InstallPreviewRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.put("mode", request.mode().name());
       if (request.mode() != PreviewMode.OFFLINE_RENDER) {
         req.set("connection", WireCodecs.encodeClusterConnection(connection));
       }
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       req.set("chart", WireCodecs.encodeChartSource(request.chart()));
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
+      putFlagIfTrue(req, "disableHooks", request.disableHooks());
+      putFlagIfTrue(req, "skipCrds", request.skipCrds());
+      putFlagIfTrue(req, "skipSchemaValidation", request.skipSchemaValidation());
+      putFlagIfTrue(req, "subNotes", request.subNotes());
+      putFlagIfTrue(req, "enableDns", request.enableDns());
+      putFlagIfTrue(req, "disableOpenApiValidation", request.disableOpenApiValidation());
+      putFlagIfTrue(req, "hideSecret", request.hideSecret());
       request
           .postRenderer()
           .ifPresent(pr -> req.set("postRenderer", WireCodecs.encodePostRenderer(pr)));
@@ -1043,15 +1080,22 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public PreviewResult previewUpgrade(UpgradePreviewRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       req.set("chart", WireCodecs.encodeChartSource(request.chart()));
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
       req.put("valuesPolicy", request.valuesPolicy().name());
+      putFlagIfTrue(req, "disableHooks", request.disableHooks());
+      putFlagIfTrue(req, "skipCrds", request.skipCrds());
+      putFlagIfTrue(req, "skipSchemaValidation", request.skipSchemaValidation());
+      putFlagIfTrue(req, "subNotes", request.subNotes());
+      putFlagIfTrue(req, "enableDns", request.enableDns());
+      putFlagIfTrue(req, "disableOpenApiValidation", request.disableOpenApiValidation());
+      putFlagIfTrue(req, "hideSecret", request.hideSecret());
       request
           .postRenderer()
           .ifPresent(pr -> req.set("postRenderer", WireCodecs.encodePostRenderer(pr)));
@@ -1068,7 +1112,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public PreviewResult previewRollback(RollbackPreviewRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       req.put("targetRevision", request.targetRevision());
@@ -1086,7 +1130,7 @@ public final class DefaultHelmClient implements HelmClient {
     public PreviewResult previewUninstall(
         UninstallPreviewRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       request.guardrails().ifPresent(g -> req.set("guardrails", WireCodecs.encodeGuardrails(g)));
@@ -1103,7 +1147,7 @@ public final class DefaultHelmClient implements HelmClient {
     public PreviewResult previewServerSideUpgrade(
         ServerSideUpgradePreviewRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = encodeSsaPreview(request);
+      JsonObject req = encodeSsaPreview(request);
       return WireCodecs.decodePreviewResult(
           Protocol.call(transport, "previewServerSideUpgrade", req, cancelToken));
     }
@@ -1117,11 +1161,13 @@ public final class DefaultHelmClient implements HelmClient {
     public ServerSideUpgradeResult upgradeServerSide(
         ServerSideUpgradeRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("preview", encodeSsaPreview(request.preview()));
       req.put("expectedPlanSha256", request.expectedPlanSha256());
       req.put("waitStrategy", request.waitStrategy().name());
       putFlagIfTrue(req, "waitForJobs", request.waitForJobs());
+      putFlagIfTrue(req, "rollbackOnFailure", request.rollbackOnFailure());
+      putFlagIfTrue(req, "cleanupOnFail", request.cleanupOnFail());
       if (request.maxHistory() > 0) {
         req.put("maxHistory", request.maxHistory());
       }
@@ -1136,12 +1182,13 @@ public final class DefaultHelmClient implements HelmClient {
           Protocol.requiredText(res, "manifestSha256"),
           Protocol.optionalText(res, "chartSha256"),
           Protocol.requiredText(res, "fieldManager"),
-          WireCodecs.decodeAppliedResources(res.get("resources")));
+          WireCodecs.decodeAppliedResources(res.get("resources")),
+          Protocol.optionalText(res, "notes"));
     }
 
-    private ObjectNode encodeGetReleaseRequest(GetReleaseRequest request) {
+    private JsonObject encodeGetReleaseRequest(GetReleaseRequest request) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       if (request.revision() > 0) {
@@ -1150,18 +1197,23 @@ public final class DefaultHelmClient implements HelmClient {
       return req;
     }
 
-    private ObjectNode encodeSsaPreview(ServerSideUpgradePreviewRequest request) {
-      ObjectNode req = Protocol.objectNode();
+    private JsonObject encodeSsaPreview(ServerSideUpgradePreviewRequest request) {
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeClusterConnection(connection));
       req.set("release", WireCodecs.encodeReleaseRef(request.release()));
       req.set("chart", WireCodecs.encodeChartSource(request.chart()));
-      ObjectNode vals = WireCodecs.encodeValues(request.values());
+      JsonObject vals = WireCodecs.encodeValues(request.values());
       if (vals != null) {
         req.set("values", vals);
       }
       req.put("valuesPolicy", request.valuesPolicy().name());
       request.fieldManager().ifPresent(fm -> req.put("fieldManager", fm));
       putFlagIfTrue(req, "forceConflicts", request.forceConflicts());
+      putFlagIfTrue(req, "disableHooks", request.disableHooks());
+      putFlagIfTrue(req, "skipCrds", request.skipCrds());
+      putFlagIfTrue(req, "skipSchemaValidation", request.skipSchemaValidation());
+      putFlagIfTrue(req, "subNotes", request.subNotes());
+      putFlagIfTrue(req, "enableDns", request.enableDns());
       putFlagIfTrue(req, "disableOpenApiValidation", request.disableOpenApiValidation());
       request
           .postRenderer()
@@ -1211,7 +1263,7 @@ public final class DefaultHelmClient implements HelmClient {
           conditions);
     }
 
-    private static void putFlagIfTrue(ObjectNode node, String field, boolean value) {
+    private static void putFlagIfTrue(JsonObject node, String field, boolean value) {
       if (value) {
         node.put(field, true);
       }
@@ -1234,8 +1286,14 @@ public final class DefaultHelmClient implements HelmClient {
 
     @Override
     public SearchRepositoryChartsResult search(SearchRepositoryChartsRequest request) {
+      return search(request, null);
+    }
+
+    @Override
+    public SearchRepositoryChartsResult search(
+        SearchRepositoryChartsRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeRepositoryConnection(connection));
       if (!request.query().isEmpty()) {
         req.put("query", request.query());
@@ -1254,7 +1312,7 @@ public final class DefaultHelmClient implements HelmClient {
       if (request.offset() > 0) {
         req.put("offset", request.offset());
       }
-      JsonNode res = Protocol.call(transport, "searchRepositoryCharts", req, null);
+      JsonNode res = Protocol.call(transport, "searchRepositoryCharts", req, cancelToken);
       List<RepositoryChartEntry> entries = new ArrayList<>();
       JsonNode arr = res.get("entries");
       if (arr != null && arr.isArray()) {
@@ -1270,8 +1328,14 @@ public final class DefaultHelmClient implements HelmClient {
 
     @Override
     public ResolveRepositoryChartResult resolve(ResolveRepositoryChartRequest request) {
+      return resolve(request, null);
+    }
+
+    @Override
+    public ResolveRepositoryChartResult resolve(
+        ResolveRepositoryChartRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeRepositoryConnection(connection));
       req.put("chartName", request.chartName());
       request.version().ifPresent(v -> req.put("version", v));
@@ -1282,15 +1346,21 @@ public final class DefaultHelmClient implements HelmClient {
       if (request.strictIndex()) {
         req.put("strictIndex", true);
       }
-      JsonNode res = Protocol.call(transport, "resolveRepositoryChart", req, null);
+      JsonNode res = Protocol.call(transport, "resolveRepositoryChart", req, cancelToken);
       return new ResolveRepositoryChartResult(
           Protocol.requiredText(res, "indexSha256"), WireCodecs.decodeRepoEntry(res.get("entry")));
     }
 
     @Override
     public PullRepositoryChartResult pull(PullRepositoryChartRequest request) {
+      return pull(request, null);
+    }
+
+    @Override
+    public PullRepositoryChartResult pull(
+        PullRepositoryChartRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeRepositoryConnection(connection));
       req.put("chartName", request.chartName());
       request.version().ifPresent(v -> req.put("version", v));
@@ -1306,7 +1376,7 @@ public final class DefaultHelmClient implements HelmClient {
       if (request.fetchProvenance()) {
         req.put("fetchProvenance", true);
       }
-      JsonNode res = Protocol.call(transport, "pullRepositoryChart", req, null);
+      JsonNode res = Protocol.call(transport, "pullRepositoryChart", req, cancelToken);
       return new PullRepositoryChartResult(
           Protocol.requiredText(res, "indexSha256"),
           Protocol.requiredText(res, "chartName"),
@@ -1319,6 +1389,12 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public VerifiedRepositoryChartResult pullAndVerify(
         PullAndVerifyRepositoryChartRequest request) {
+      return pullAndVerify(request, null);
+    }
+
+    @Override
+    public VerifiedRepositoryChartResult pullAndVerify(
+        PullAndVerifyRepositoryChartRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
       PullRepositoryChartRequest base = request.pullRequest();
       PullRepositoryChartRequest effective = base;
@@ -1334,7 +1410,7 @@ public final class DefaultHelmClient implements HelmClient {
         base.expectedChartSha256().ifPresent(b::expectedChartSha256);
         effective = b.build();
       }
-      PullRepositoryChartResult pulled = pull(effective);
+      PullRepositoryChartResult pulled = pull(effective, cancelToken);
       byte[] provBytes =
           request
               .explicitProvenanceBytes()
@@ -1350,7 +1426,7 @@ public final class DefaultHelmClient implements HelmClient {
       request.publicKeyPath().ifPresent(vb::publicKeyPath);
       request.expectedSignerFingerprint().ifPresent(vb::expectedSignerFingerprint);
       request.verificationTime().ifPresent(vb::verificationTime);
-      VerifyProvenanceResult verified = provenanceClient.verify(vb.build());
+      VerifyProvenanceResult verified = provenanceClient.verify(vb.build(), cancelToken);
       return new VerifiedRepositoryChartResult(pulled, verified);
     }
   }
@@ -1371,24 +1447,41 @@ public final class DefaultHelmClient implements HelmClient {
 
     @Override
     public OciTagListResult listTags(int limit) {
-      ObjectNode req = Protocol.objectNode();
+      return listTags(limit, null);
+    }
+
+    @Override
+    public OciTagListResult listTags(int limit, CancelToken cancelToken) {
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeOciConnection(connection));
       if (limit > 0) {
         req.put("limit", limit);
       }
-      JsonNode res = Protocol.call(transport, "listOciTags", req, null);
+      JsonNode res = Protocol.call(transport, "listOciTags", req, cancelToken);
       return new OciTagListResult(Protocol.stringList(res.get("tags")));
     }
 
     @Override
     public OciChartDescriptor resolve(OciChartRequest request) {
-      JsonNode res = Protocol.call(transport, "resolveOciChart", encodeOciRequest(request), null);
+      return resolve(request, null);
+    }
+
+    @Override
+    public OciChartDescriptor resolve(OciChartRequest request, CancelToken cancelToken) {
+      JsonNode res =
+          Protocol.call(transport, "resolveOciChart", encodeOciRequest(request), cancelToken);
       return WireCodecs.decodeOciDescriptor(res);
     }
 
     @Override
     public PullOciChartResult pull(OciChartRequest request) {
-      JsonNode res = Protocol.call(transport, "pullOciChart", encodeOciRequest(request), null);
+      return pull(request, null);
+    }
+
+    @Override
+    public PullOciChartResult pull(OciChartRequest request, CancelToken cancelToken) {
+      JsonNode res =
+          Protocol.call(transport, "pullOciChart", encodeOciRequest(request), cancelToken);
       return new PullOciChartResult(
           WireCodecs.decodeOciDescriptor(res.get("descriptor")),
           WireCodecs.decodePackageResult(res.get("archive")),
@@ -1398,8 +1491,13 @@ public final class DefaultHelmClient implements HelmClient {
 
     @Override
     public PushOciChartResult push(PushOciChartRequest request) {
+      return push(request, null);
+    }
+
+    @Override
+    public PushOciChartResult push(PushOciChartRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeOciConnection(connection));
       req.set("chart", WireCodecs.encodeChartSource(request.chart()));
       request.tag().ifPresent(t -> req.put("tag", t));
@@ -1409,7 +1507,9 @@ public final class DefaultHelmClient implements HelmClient {
       request
           .provenance()
           .ifPresent(p -> req.put("provenanceBase64", Base64.getEncoder().encodeToString(p)));
-      JsonNode res = Protocol.call(transport, "pushOciChart", req, null);
+      Protocol.putStringMap(req, "annotations", request.annotations());
+      request.creationTime().ifPresent(t -> req.put("creationTime", t.toString()));
+      JsonNode res = Protocol.call(transport, "pushOciChart", req, cancelToken);
       return new PushOciChartResult(
           Protocol.requiredText(res, "outcome"),
           Protocol.requiredText(res, "tag"),
@@ -1421,8 +1521,14 @@ public final class DefaultHelmClient implements HelmClient {
 
     @Override
     public VerifiedOciChartResult pullAndVerify(PullAndVerifyOciChartRequest request) {
+      return pullAndVerify(request, null);
+    }
+
+    @Override
+    public VerifiedOciChartResult pullAndVerify(
+        PullAndVerifyOciChartRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      PullOciChartResult pulled = pull(request.chartRequest());
+      PullOciChartResult pulled = pull(request.chartRequest(), cancelToken);
       byte[] provBytes =
           request
               .explicitProvenanceBytes()
@@ -1438,19 +1544,25 @@ public final class DefaultHelmClient implements HelmClient {
       request.publicKeyPath().ifPresent(vb::publicKeyPath);
       request.expectedSignerFingerprint().ifPresent(vb::expectedSignerFingerprint);
       request.verificationTime().ifPresent(vb::verificationTime);
-      VerifyProvenanceResult verified = provenanceClient.verify(vb.build());
+      VerifyProvenanceResult verified = provenanceClient.verify(vb.build(), cancelToken);
       return new VerifiedOciChartResult(pulled, verified);
     }
 
     @Override
     public PullOciArtifactResult pullArtifact(PullOciArtifactRequest request) {
+      return pullArtifact(request, null);
+    }
+
+    @Override
+    public PullOciArtifactResult pullArtifact(
+        PullOciArtifactRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeOciConnection(connection));
       req.put("reference", request.reference());
       request.expectedDigest().ifPresent(d -> req.put("expectedDigest", d));
       request.expectedPayloadSha256().ifPresent(s -> req.put("expectedPayloadSha256", s));
-      JsonNode res = Protocol.call(transport, "pullOciArtifact", req, null);
+      JsonNode res = Protocol.call(transport, "pullOciArtifact", req, cancelToken);
       return new PullOciArtifactResult(
           Protocol.requiredText(res, "reference"),
           Protocol.requiredText(res, "manifestDigest"),
@@ -1459,15 +1571,25 @@ public final class DefaultHelmClient implements HelmClient {
           Protocol.requiredBase64(res, "payloadBase64"),
           Protocol.requiredText(res, "payloadSha256"),
           Protocol.requiredLong(res, "size"),
-          Protocol.stringMap(res.get("annotations")));
+          Protocol.stringMap(res.get("annotations")),
+          Protocol.optionalText(res, "subjectDigest").orElse(null));
     }
 
     @Override
     public PushOciArtifactResult pushArtifact(PushOciArtifactRequest request) {
+      return pushArtifact(request, null);
+    }
+
+    @Override
+    public PushOciArtifactResult pushArtifact(
+        PushOciArtifactRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeOciConnection(connection));
-      req.put("tag", request.tag());
+      if (!request.tag().isEmpty()) {
+        req.put("tag", request.tag());
+      }
+      request.subjectDigest().ifPresent(d -> req.put("subjectDigest", d));
       req.put("artifactType", request.artifactType());
       request.mediaType().ifPresent(m -> req.put("mediaType", m));
       req.put("payloadBase64", Base64.getEncoder().encodeToString(request.payload()));
@@ -1475,22 +1597,56 @@ public final class DefaultHelmClient implements HelmClient {
       if (request.allowTagOverwrite()) {
         req.put("allowTagOverwrite", true);
       }
-      JsonNode res = Protocol.call(transport, "pushOciArtifact", req, null);
+      JsonNode res = Protocol.call(transport, "pushOciArtifact", req, cancelToken);
       return new PushOciArtifactResult(
           Protocol.requiredText(res, "outcome"),
-          Protocol.requiredText(res, "tag"),
+          Protocol.optionalText(res, "tag").orElse(""),
           Protocol.requiredText(res, "manifestDigest"),
           Protocol.requiredText(res, "artifactType"),
           Protocol.requiredText(res, "mediaType"),
           Protocol.requiredText(res, "payloadSha256"),
-          Protocol.requiredLong(res, "size"));
+          Protocol.requiredLong(res, "size"),
+          Protocol.optionalText(res, "subjectDigest"));
     }
 
-    private ObjectNode encodeOciRequest(OciChartRequest request) {
+    @Override
+    public OciReferrerListResult listReferrers(ListOciReferrersRequest request) {
+      return listReferrers(request, null);
+    }
+
+    @Override
+    public OciReferrerListResult listReferrers(
+        ListOciReferrersRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("connection", WireCodecs.encodeOciConnection(connection));
-      ObjectNode sel = Protocol.objectNode();
+      req.put("subjectDigest", request.subjectDigest());
+      request.artifactType().ifPresent(a -> req.put("artifactType", a));
+      if (request.limit() > 0) {
+        req.put("limit", request.limit());
+      }
+      JsonNode res = Protocol.call(transport, "listOciReferrers", req, cancelToken);
+      List<OciReferrerDescriptor> refs = new ArrayList<>();
+      JsonNode arr = res.get("referrers");
+      if (arr != null && arr.isArray()) {
+        for (JsonNode item : arr) {
+          refs.add(
+              new OciReferrerDescriptor(
+                  Protocol.requiredText(item, "mediaType"),
+                  Protocol.requiredText(item, "digest"),
+                  Protocol.requiredLong(item, "size"),
+                  Protocol.optionalText(item, "artifactType"),
+                  Protocol.stringMap(item.get("annotations"))));
+        }
+      }
+      return new OciReferrerListResult(Protocol.requiredText(res, "subjectDigest"), refs);
+    }
+
+    private JsonObject encodeOciRequest(OciChartRequest request) {
+      Objects.requireNonNull(request, "request");
+      JsonObject req = Protocol.objectNode();
+      req.set("connection", WireCodecs.encodeOciConnection(connection));
+      JsonObject sel = Protocol.objectNode();
       sel.put("kind", request.selector().kind().name());
       sel.put("value", request.selector().value());
       req.set("selector", sel);
@@ -1512,10 +1668,15 @@ public final class DefaultHelmClient implements HelmClient {
 
     @Override
     public DependencyListResult list(ChartSource source) {
+      return list(source, null);
+    }
+
+    @Override
+    public DependencyListResult list(ChartSource source, CancelToken cancelToken) {
       Objects.requireNonNull(source, "source");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("source", WireCodecs.encodeChartSource(source));
-      JsonNode res = Protocol.call(transport, "listDependencies", req, null);
+      JsonNode res = Protocol.call(transport, "listDependencies", req, cancelToken);
       List<DependencyStatus> deps = new ArrayList<>();
       JsonNode arr = res.get("dependencies");
       if (arr != null && arr.isArray()) {
@@ -1540,22 +1701,33 @@ public final class DefaultHelmClient implements HelmClient {
 
     @Override
     public DependencyResult buildLocked(DependencyRequest request) {
-      return execute("buildLockedDependencies", request);
+      return buildLocked(request, null);
+    }
+
+    @Override
+    public DependencyResult buildLocked(DependencyRequest request, CancelToken cancelToken) {
+      return execute("buildLockedDependencies", request, cancelToken);
     }
 
     @Override
     public DependencyResult update(DependencyRequest request) {
-      return execute("updateDependencies", request);
+      return update(request, null);
     }
 
-    private DependencyResult execute(String op, DependencyRequest request) {
+    @Override
+    public DependencyResult update(DependencyRequest request, CancelToken cancelToken) {
+      return execute("updateDependencies", request, cancelToken);
+    }
+
+    private DependencyResult execute(
+        String op, DependencyRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("source", WireCodecs.encodeChartSource(request.source()));
       if (!request.artifacts().isEmpty()) {
-        ArrayNode arr = Protocol.arrayNode();
+        JsonArray arr = Protocol.arrayNode();
         for (DependencyArtifact artifact : request.artifacts()) {
-          ObjectNode entry = Protocol.objectNode();
+          JsonObject entry = Protocol.objectNode();
           entry.set("chart", WireCodecs.encodeChartSource(artifact.chart()));
           artifact.repository().ifPresent(r -> entry.put("repository", r));
           arr.add(entry);
@@ -1563,9 +1735,9 @@ public final class DefaultHelmClient implements HelmClient {
         req.set("artifacts", arr);
       }
       if (!request.repositories().isEmpty()) {
-        ArrayNode arr = Protocol.arrayNode();
+        JsonArray arr = Protocol.arrayNode();
         for (DependencyRepositorySource src : request.repositories()) {
-          ObjectNode entry = Protocol.objectNode();
+          JsonObject entry = Protocol.objectNode();
           entry.put("declaredUrl", src.declaredUrl());
           entry.set("connection", WireCodecs.encodeRepositoryConnection(src.connection()));
           arr.add(entry);
@@ -1573,9 +1745,9 @@ public final class DefaultHelmClient implements HelmClient {
         req.set("repositories", arr);
       }
       if (!request.ociRegistries().isEmpty()) {
-        ArrayNode arr = Protocol.arrayNode();
+        JsonArray arr = Protocol.arrayNode();
         for (DependencyOciSource src : request.ociRegistries()) {
-          ObjectNode entry = Protocol.objectNode();
+          JsonObject entry = Protocol.objectNode();
           entry.put("declaredUrl", src.declaredUrl());
           entry.set("connection", WireCodecs.encodeOciConnection(src.connection()));
           arr.add(entry);
@@ -1589,7 +1761,7 @@ public final class DefaultHelmClient implements HelmClient {
       }
       request.timeout().ifPresent(d -> req.put("timeoutMillis", Math.toIntExact(d.toMillis())));
 
-      JsonNode res = Protocol.call(transport, op, req, null);
+      JsonNode res = Protocol.call(transport, op, req, cancelToken);
       List<DependencyEvidence> sources = new ArrayList<>();
       JsonNode arr = res.get("sources");
       if (arr != null && arr.isArray()) {
@@ -1627,7 +1799,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public VerifyProvenanceResult verify(VerifyProvenanceRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("chart", WireCodecs.encodeChartSource(request.chart()));
       req.put("expectedFileName", request.expectedFileName());
       request
@@ -1658,7 +1830,8 @@ public final class DefaultHelmClient implements HelmClient {
           Protocol.requiredText(res, "chartSha256"),
           Protocol.requiredText(res, "provenanceSha256"),
           Protocol.requiredText(res, "primaryFingerprint"),
-          Protocol.requiredText(res, "signingFingerprint"));
+          Protocol.requiredText(res, "signingFingerprint"),
+          Protocol.stringList(res.get("signerIdentities")));
     }
 
     @Override
@@ -1669,7 +1842,7 @@ public final class DefaultHelmClient implements HelmClient {
     @Override
     public SignChartResult sign(SignChartRequest request, CancelToken cancelToken) {
       Objects.requireNonNull(request, "request");
-      ObjectNode req = Protocol.objectNode();
+      JsonObject req = Protocol.objectNode();
       req.set("chart", WireCodecs.encodeChartSource(request.chart()));
       req.put("expectedFileName", request.expectedFileName());
       request

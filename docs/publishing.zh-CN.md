@@ -1,6 +1,6 @@
 # Maven Central 发布手册
 
-本项目当前为本地开发中的 `com.luhuiguo.helm:helm-sdk-java:0.1.0-SNAPSHOT`，尚无推送、上传或发布。首次正式发布前须核实真实提交、版本标签、Apache-2.0 许可、开发者信息及六平台原生验收结果。Java 主 JAR（已将内部 Jackson 3 遮蔽重定位，对外零运行时传递依赖）加六个 `native-<os>-<arch>` classifier 一次发布，确认均可从 Central 下载后，再单独发布 `all/pom.xml` 聚合 POM（不重复打包二进制）。
+`com.luhuiguo.helm:helm-sdk-java:0.1.0` 已在 Maven Central 正式发布；当前本地准备中的下一版本 `0.1.1` 尚未推送、打标签或发布。每个正式版本发布前均须核实真实提交、版本标签、Apache-2.0 许可、开发者信息及六平台原生验收结果。Java 主 JAR（内置纯 Java 零依赖 RFC 8259 JSON 编解码器，无任何第三方传递依赖与 Shade 重定位开销）加六个 `native-<os>-<arch>` classifier 一次发布，确认均可从 Central 下载后，再单独发布 `all/pom.xml` 聚合 POM（不重复打包二进制）。
 
 ## 账户与命名空间准备
 
@@ -34,6 +34,6 @@
 
 插件配置参考 [Central Publishing Maven Plugin](https://central.sonatype.org/publish/publish-portal-maven/)。
 
-## GitHub Actions 受控发布流程（复核后启用）
+## GitHub Actions 受控发布流程
 
 在 GitHub Settings → Environments 中创建受保护的 `central` 环境（配置审批人与仅限正式 tag 规则），添加 Environment Secrets：`CENTRAL_TOKEN_USERNAME`、`CENTRAL_TOKEN_PASSWORD`、`GPG_PRIVATE_KEY`（ASCII armor 私钥）和 `GPG_PASSPHRASE`。常规六平台 CI 不接触任何发布凭据。本地生成专用签名密钥（如 `gpg --full-generate-key`，建议 RSA 4096）并妥善备份私钥与吊销证书后，仅通过本地安全流程导入 Secrets。正式 tag 对应的六平台 CI 全绿后，手动触发 `.github/workflows/release.yml`，工作流会校验 tag、`pom.xml`/`all/pom.xml` 的 `<scm><tag>`、六平台产物哈希与独立声明，并在人工确认后上传至 Central Portal 等待最终手动发布。

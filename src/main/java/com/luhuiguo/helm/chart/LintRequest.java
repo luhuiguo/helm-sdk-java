@@ -6,6 +6,7 @@ import com.luhuiguo.helm.ChartSource;
 import com.luhuiguo.helm.ValuesInput;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 /** Request to run official Helm lint rules against a chart source. */
 public final class LintRequest {
@@ -149,13 +150,45 @@ public final class LintRequest {
     }
 
     /**
-     * Sets values overrides for linting.
+     * Replaces values overrides for linting.
      *
      * @param values values input
      * @return this builder
      */
     public Builder values(ValuesInput values) {
       this.values = Objects.requireNonNull(values, "values");
+      return this;
+    }
+
+    /**
+     * Replaces values overrides with a single YAML string.
+     *
+     * @param valuesYaml YAML text
+     * @return this builder
+     */
+    public Builder valuesYaml(String valuesYaml) {
+      this.values = ValuesInput.ofYaml(valuesYaml);
+      return this;
+    }
+
+    /**
+     * Incrementally modifies layered values overrides starting from the current {@link ValuesInput}
+     * snapshot (or an empty builder if none has been configured).
+     *
+     * @param configurer values builder operator that must return the supplied builder instance
+     * @return this builder
+     */
+    public Builder configureValues(UnaryOperator<ValuesInput.Builder> configurer) {
+      Objects.requireNonNull(configurer, "configurer");
+      ValuesInput.Builder builder =
+          this.values == null ? ValuesInput.builder() : this.values.toBuilder();
+      ValuesInput.Builder updated =
+          Objects.requireNonNull(configurer.apply(builder), "configurer returned null builder");
+      if (updated != builder) {
+        throw new IllegalArgumentException(
+            "configurer must return the supplied builder instance; use values(...) to replace it");
+      }
+      this.values = updated.build();
       return this;
     }
 

@@ -32,4 +32,20 @@ public record GetReleaseContentRequest(
   public static GetReleaseContentRequest latest(ReleaseRef release, ReleaseContentSection section) {
     return new GetReleaseContentRequest(release, 0, section);
   }
+
+  /**
+   * Reads a section from a specific release revision.
+   *
+   * @param release target release
+   * @param revision positive revision number
+   * @param section content section
+   * @return content request
+   */
+  public static GetReleaseContentRequest revision(
+      ReleaseRef release, int revision, ReleaseContentSection section) {
+    if (revision <= 0) {
+      throw new IllegalArgumentException("revision must be positive");
+    }
+    return new GetReleaseContentRequest(release, revision, section);
+  }
 }

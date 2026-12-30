@@ -1,27 +1,48 @@
 # Helm SDK Java
 
-基于官方 [Helm Go SDK](https://helm.sh/docs/sdk/gosdk/) **v4.3.3** 与 Java 22+ 稳定 FFM API 的通用 Java SDK。对外**零运行时传递依赖**（内部 Jackson 3 已遮蔽重定位），不调用 Helm CLI 子进程、不依赖 JNA、不在运行时下载原生库。
+基于官方 [Helm Go SDK](https://helm.sh/docs/sdk/gosdk/) **v4.3.3** 与 Java 22+ 稳定 FFM API 的通用 Java SDK。对外**零运行时传递依赖**（内置纯 Java 零依赖 RFC 8259 JSON 编解码器，核心 JAR 仅约 415 KB），不调用 Helm CLI 子进程、不依赖 JNA、不在运行时下载原生库。
 
-[English README](README.md) · [架构](docs/architecture.md) · [能力覆盖](docs/helm-go-sdk-coverage.md) · [验收记录](docs/acceptance.md) · [中文发布手册](docs/publishing.zh-CN.md)
+[English README](README.md) · [使用指南 (Usage Guide)](docs/usage.md) · [API 参考 (API Reference)](docs/api-reference.md) · [架构](docs/architecture.md) · [能力覆盖](docs/helm-go-sdk-coverage.md) · [验收记录](docs/acceptance.md) · [中文发布手册](docs/publishing.zh-CN.md)
 
-**预发布状态：** `0.1.0-SNAPSHOT`，尚未发布。基于 C ABI v1（`helm_sdk_abi_version() == 1`）提供 **45 项命名协议操作**，采用**“通用 Helm SDK 核心 + 可选组合式合规护栏（`GuardrailPolicy`）”**分层设计与清晰的领域子包。
+**版本状态：** `0.1.1`（本地待发布）。基于 C ABI v1（`helm_sdk_abi_version() == 1`）提供 **46 项命名协议操作**，采用**“通用 Helm SDK 核心 + 可选组合式合规护栏（`GuardrailPolicy`）”**分层设计与清晰的领域子包。
 
 ## 核心能力
 
 | 领域客户端 | 主要能力 |
 | --- | --- |
-| `helm.charts()` | `show`、`template`、`packageChart`、`lint`、`coalesceValues`、`validateValues`、`createChart`（`helm create` / `--starter`）；支持本地目录、`.tgz` 路径及**内存 `.tgz` 字节数组**；支持多层 `ValuesInput`；内置声明式进程内 `PostRenderer`（标签/注解注入、镜像前缀重写、Merge/JSON Patch 及 `COMBINED`/`SEPARATE`/`NO_HOOKS`）；支持 `strict`、`enableDns`、`subNotes` 与集群感知只读 `lookup` 渲染；`lint` 支持 `withSubcharts` 与 `skipSchemaValidation`。 |
-| `helm.clusterCapabilities(...)` 与 `helm.releases(conn)` | 显式 `ClusterConnection`（Bearer/mTLS/Basic/显式 kubeconfig、`ClusterImpersonation` 用户模拟、`SECRET`/`CONFIGMAP`/`SQL` 存储驱动）；`list`、`history`、`get`、`getMetadata`、`getValues`、`getContent`、`status`、基于 `kstatus` 的全工作负载 `readiness`、历史版本结构化 `diffRevisions`；通用 `install`（含 `replace`/`generateName`/`nameTemplate`/`postRenderer`）、`upgrade`（含 `installIfMissing`/`postRenderer`）、`rollback`、`uninstall`、`test`；三类只读预览与 generation 锚定 SSA；可选 `GuardrailPolicy`。 |
-| `helm.repositories(conn)` 与 `helm.generateRepositoryIndex(...)` | 经典 HTTP(S) 仓库 `search`、`resolve`、`pull`（支持同步拉取 `.prov`）、一步式 `pullAndVerify`，以及纯离线 `generateRepositoryIndex`（`helm repo index` 生成与增量 `--merge`）；支持 gzip `index.yaml`（16 MiB / 10 万版本）与受控 3xx 跨源脱敏重定向。 |
-| `helm.oci(conn)` | 隔离 ORAS 客户端（不读宿主凭据）；`listTags`、`resolve`、`pull`（返回 `.prov`）、`push`（默认禁止覆盖或显式 `allowTagOverwrite`）、一步式 `pullAndVerify`，以及通用 OCI 1.1 工件 `pullArtifact`/`pushArtifact`（SBOM/签名/证明等）；支持 GCR/GAR `/v2/token` 与 3xx Blob 重定向。 |
-| `helm.dependencies()` | `list`、`buildLocked`、`update`，支持纯离线组装（经典仓库、`oci://` 及 `file://` 本地子目录依赖）以及基于显式仓库/OCI 连接池的受控在线解析（零宿主全局配置）。 |
-| `helm.provenance()` | 显式 OpenPGP `verify`、`sign` 与纯内存一步式 `packageAndSign`，支持主签名密钥、Certify-only 主钥+签名子钥、离线 GNU dummy 主钥、多证书密钥环、可选 `verificationTime` 与内存私钥清零。 |
+| `helm.charts()` | `show`（含结构化 `ChartMetadata`）、`template`（含 `skipTests` 与 glob `showOnly`）、`packageChart`、`lint`、`coalesceValues`、`validateValues`、`createChart`（`helm create` / `--starter`）；支持本地目录、`.tgz` 路径及**内存 `.tgz` 字节数组**；支持多层 `ValuesInput`（YAML、`addYamlFile`、`Map`、类型化 `set`/`setString`/`setLiteral`/`setFile` 与根对象 `--set-json`）；内置声明式进程内 `PostRenderer`（标签/注解注入、镜像前缀重写、Merge/JSON Patch 及 `COMBINED`/`SEPARATE`/`NO_HOOKS`）；支持 `strict`、`enableDns`、`subNotes` 与集群感知只读 `lookup` 渲染；`lint` 支持 `withSubcharts` 与 `skipSchemaValidation`。 |
+| `helm.clusterCapabilities(...)` 与 `helm.releases(conn)` | 显式 `ClusterConnection`（Bearer/mTLS/Basic/显式 kubeconfig、`ClusterImpersonation` 用户模拟、`SECRET`/`CONFIGMAP`/`SQL` 存储驱动）；`list`（精确 `PENDING_INSTALL`/`PENDING_UPGRADE`/`PENDING_ROLLBACK` 位掩码）、`history`、`get`、`getMetadata`、`getValues`、`getContent`、`status`、基于 `kstatus` 的全工作负载 `readiness`、历史版本结构化 `diffRevisions`；通用 `install`（含 `replace`/`generateName`/`nameTemplate`/`fieldManager`/dry-run `hideSecret`/`notes`/`postRenderer`）、`upgrade`（含 `installIfMissing` 重装 `keepHistory` 已卸载 Release/`fieldManager`/dry-run `hideSecret`/`notes`/`postRenderer`）、`rollback`（含 `fieldManager`）、`uninstall`、`test`；三类只读预览与 generation 锚定 SSA（完整透传 `disableHooks`/`skipCrds`/`rollbackOnFailure`/`cleanupOnFail`/`notes`）；可选 `GuardrailPolicy`（含渲染及集群现有对象 `forbiddenAnnotationKeys`/`forbiddenLabelKeys` 禁用元数据键拦截）。 |
+| `helm.repositories(conn)` 与 `helm.generateRepositoryIndex(...)` | 经典 HTTP(S) 仓库 `search`、`resolve`、`pull`（支持同步拉取 `.prov`）、一步式 `pullAndVerify`（均支持 `CancelToken`），以及纯离线 `generateRepositoryIndex`（`helm repo index` 生成与增量 `--merge`）；支持 gzip `index.yaml`（16 MiB / 10 万版本）、受控 3xx 跨源脱敏重定向、mTLS 客户端证书与显式 `insecureSkipVerify`。 |
+| `helm.oci(conn)` | 隔离 ORAS 客户端（不读宿主凭据，全部操作支持 `CancelToken`）；`listTags`、`resolve`（返回 `annotations`）、`pull`（返回 `.prov`）、`push`（遵循官方 `org.opencontainers.image.*` 派生 + `Chart.yaml.annotations` + 自定义 `annotations` + 确定性 `creationTime`，默认禁止覆盖或显式 `allowTagOverwrite`）、一步式 `pullAndVerify`、通用 OCI 1.1 工件 `pullArtifact`/`pushArtifact`（支持 `subjectDigest` 与无 tag Referrer）以及 `listReferrers`（OCI 1.1 Referrers API + 自动 tag-schema 回退）；支持 mTLS、显式 `insecureSkipVerify`、GCR/GAR `/v2/token` 与 3xx Blob 重定向。 |
+| `helm.dependencies()` | `list`、`buildLocked`、`update`（均支持 `CancelToken`），支持纯离线组装（经典仓库、`oci://` 及 `file://` 本地子目录依赖）以及基于显式仓库/OCI 连接池的受控在线解析（零宿主全局配置）。 |
+| `helm.provenance()` | 显式 OpenPGP `verify`、`sign` 与纯内存一步式 `packageAndSign`，支持主签名密钥、Certify-only 主钥+签名子钥、离线 GNU dummy 主钥、传统二进制密钥环、多块拼接 ASCII-armored 密钥环与 GnuPG 2.1+ `.kbx` keybox、返回 `signerIdentities`、可选 `verificationTime` 与内存私钥清零。 |
 
-Windows amd64 与 Linux amd64 已通过原生、C ABI、真实 FFM 及独立 Classpath / JPMS 打包 JAR 的本地合成夹具验证，Linux amd64 打包 JAR 亦已通过本地 k3s `v1.37.4+k3s1` 集群的 12 阶段真实 Kubernetes 隔离验收。真实 PostgreSQL SQL 存储、官方窗口外 Kubernetes 版本、真实外部仓库/OCI Registry、其余四个 OS/架构 CI 平台以及最低 JDK 22 运行时验收均作为独立待验收项记录于 [验收记录](docs/acceptance.md)。
+Windows amd64 与 Linux amd64 已通过原生、C ABI、真实 FFM 及独立 Classpath / JPMS 打包 JAR 的本地合成夹具验证；Linux amd64 打包 JAR 已通过本地 k3s `v1.37.4+k3s1` 集群的 14 阶段真实 Kubernetes 隔离验收，Windows amd64 打包 JAR 已通过窗口外 Kubernetes `v1.32.9` 集群的 12 阶段真实验收。真实 PostgreSQL SQL 存储、更新版本窗口外 Kubernetes 集群（`1.38+`）、真实外部仓库/OCI Registry、其余四个 OS/架构 CI 平台以及最低 JDK 22 运行时验收均作为独立待验收项记录于 [验收记录](docs/acceptance.md)。
+
+## 快速开始
+
+所有领域客户端均同时支持**显式不可变 `*Request` 对象**（适合复用、审计及配合 `CancelToken` 取消）与**简洁 Lambda / 直给 `default` 便捷重载**：
+
+```java
+var helm = HelmClient.load();
+var pkg = helm.charts().packageChart(chartDir, req -> req.sourceDateEpochSeconds(1700000000L));
+ChartSource chart = pkg.toChartSource();
+
+var rendered = helm.charts().template(chart, "demo", "sandbox", req -> req
+    .configureValues(v -> v.addYaml("replicaCount: 2\n").set("service.port", 8080))
+    .kubeVersion("v1.36.0")
+    .includeCrds(true));
+
+var releases = helm.releases(ClusterConnection.ofKubeconfig(kubeconfigYaml));
+var installed = releases.install(ReleaseRef.of("sandbox", "demo"), chart, req -> req
+    .configureValues(v -> v.set("replicaCount", 2))
+    .guardrails(GuardrailPolicy.strictApplicationProfile()) // 可选护栏
+    .configureGuardrails(g -> g.maxResources(20))); // 在严格护栏基础上增量细化
+```
 
 ## 依赖与模块支持
 
-- Maven 坐标：`com.luhuiguo.helm:helm-sdk-java`（计划首版 `0.1.0`，尚未发布）。
+- Maven 坐标：`com.luhuiguo.helm:helm-sdk-java`（当前版本 `0.1.1`）。
 - 核心 JAR 零运行时传递依赖，声明 `Automatic-Module-Name: com.luhuiguo.helm`；各平台 native classifier JAR 声明独立的 `Automatic-Module-Name: com.luhuiguo.helm.runtime.<os>.<arch>`，完整兼容 classpath 与 JPMS `--module-path`。
 - `HelmClient.load()` 支持普通 companion JAR、Spring Boot 嵌套 JAR（`jar:nested:` 与 `BOOT-INF/lib/`）以及经 SHA-256 校验的 shaded/uber JAR；Windows 下按 SHA-256 内容寻址缓存于 `%LOCALAPPDATA%\helm-sdk-java\cache\`（使用 NTFS 精确所有者 SID ACL，彻底避免临时 DLL 泄漏）；Linux `noexec` `/tmp` 环境可通过 `HelmLoadOptions.builder().extractDirectory(...)` 或 `-Dhelm.sdk.native.extractDir=...` 指定解压目录。
 - 虚拟线程场景可通过 `HelmLoadOptions.builder().nativeCallExecutor(platformExecutor)` 避免 FFM 阻塞固定载体线程；支持 `CancelToken` 协作取消（`helm_sdk_cancel`）。
@@ -30,6 +51,6 @@ Windows amd64 与 Linux amd64 已通过原生、C ABI、真实 FFM 及独立 Cla
 
 ## 开发与质量门禁
 
-- `mise run quality` 执行完整质量检查（Python 工具测试、SPDX 头、Go 格式/依赖校验/测试/vet、Java 测试、Shade 打包、Spotless、Checkstyle、SpotBugs）。
+- `mise run quality` 执行完整质量检查（Python 工具测试、SPDX 头、Go 格式/依赖校验/测试/vet、Java 测试、打包、Spotless、Checkstyle、SpotBugs）。
 - 原生构建：`sh scripts/build-native.sh` 或 `scripts/build-native.ps1 -CompilerPath <gcc.exe>`（启用 `-ldflags="-s -w"`，Linux 同步应用 `native/helm_sdk.version` 符号隐藏脚本）；使用 `scripts/prepare-native-artifacts.py` 暂存并校验精确制品。
 - 许可证：Apache-2.0。

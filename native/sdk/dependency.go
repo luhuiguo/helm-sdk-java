@@ -41,7 +41,7 @@ type dependencyStatusDTO struct {
 	Alias      string `json:"alias,omitempty"`
 	Condition  string `json:"condition,omitempty"`
 	Vendored   bool   `json:"vendored"`
-	Status     string `json:"status"` // OK | MISSING | WRONG_VERSION | UNPACKED
+	Status     string `json:"status"` // OK | MISSING | WRONG_VERSION
 }
 
 type listDepsResult struct {
@@ -61,9 +61,12 @@ func handleListDependencies(ctx context.Context, raw json.RawMessage) envelope {
 		return chartErrorEnvelope(err)
 	}
 	ch := captured.Chart
-	vendored := map[string]*v2.Chart{}
+	vendored := map[string][]*v2.Chart{}
 	for _, dep := range ch.Dependencies() {
-		vendored[dep.Name()] = dep
+		if dep == nil {
+			continue
+		}
+		vendored[dep.Name()] = append(vendored[dep.Name()], dep)
 	}
 	out := make([]dependencyStatusDTO, 0, len(ch.Metadata.Dependencies))
 	for _, d := range ch.Metadata.Dependencies {
@@ -75,16 +78,40 @@ func handleListDependencies(ctx context.Context, raw json.RawMessage) envelope {
 			Condition:  d.Condition,
 			Status:     "MISSING",
 		}
-		if sub, ok := vendored[d.Name]; ok && sub != nil && sub.Metadata != nil {
-			item.Vendored = true
-			if c, err := semver.NewConstraint(d.Version); err == nil {
-				if sv, err := semver.NewVersion(sub.Metadata.Version); err == nil && c.Check(sv) {
-					item.Status = "OK"
-				} else {
-					item.Status = "WRONG_VERSION"
+		lookupKey := d.Name
+		if d.Alias != "" {
+			if _, ok := vendored[d.Alias]; ok {
+				lookupKey = d.Alias
+			}
+		}
+		if subs := vendored[lookupKey]; len(subs) > 0 {
+			var chosen *v2.Chart
+			c, cErr := semver.NewConstraint(d.Version)
+			for _, candidate := range subs {
+				if candidate == nil || candidate.Metadata == nil {
+					continue
 				}
-			} else {
-				item.Status = "OK"
+				if chosen == nil {
+					chosen = candidate
+				}
+				if cErr == nil {
+					if sv, err := semver.NewVersion(candidate.Metadata.Version); err == nil && c.Check(sv) {
+						chosen = candidate
+						break
+					}
+				}
+			}
+			if chosen != nil && chosen.Metadata != nil {
+				item.Vendored = true
+				if cErr == nil {
+					if sv, err := semver.NewVersion(chosen.Metadata.Version); err == nil && c.Check(sv) {
+						item.Status = "OK"
+					} else {
+						item.Status = "WRONG_VERSION"
+					}
+				} else {
+					item.Status = "OK"
+				}
 			}
 		}
 		out = append(out, item)
@@ -151,6 +178,21 @@ func (g *memoryDepGetter) Get(href string, _ ...getter.Option) (*bytes.Buffer, e
 	return bytes.NewBuffer(bytes.Clone(data)), nil
 }
 
+func dependencyPullErrorEnvelope(err error, depName string) envelope {
+	var dpe *depPullError
+	if errors.As(err, &dpe) && dpe.apiErr != nil {
+		cp := *dpe.apiErr
+		details := cloneStringMap(cp.Details)
+		if details == nil {
+			details = map[string]string{}
+		}
+		details["dependency"] = depName
+		cp.Details = details
+		return envelope{Error: &cp}
+	}
+	return failDetails("DEPENDENCY_VERSION_MISMATCH", "Controlled online dependency pull failed: "+sanitizeForDiagnostic(err.Error(), "", 256), map[string]string{"dependency": depName})
+}
+
 func canonicalDepRepoURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.HasPrefix(trimmed, "file://") {
@@ -182,8 +224,11 @@ func runOfflineDependencies(parentCtx context.Context, raw json.RawMessage, isUp
 	if req.SourceDateEpochSeconds != nil && (*req.SourceDateEpochSeconds < 0 || *req.SourceDateEpochSeconds > maxSourceDateEpoch) {
 		return fail("INVALID_REQUEST", "sourceDateEpochSeconds out of valid UTC range.")
 	}
+	if req.TimeoutMillis < 0 || req.TimeoutMillis > maxClusterTimeoutMs {
+		return failDetails("INVALID_REQUEST", "timeoutMillis must be 0..300000 ms.", map[string]string{"field": "timeoutMillis"})
+	}
 	timeout := defaultDepTimeout
-	if req.TimeoutMillis > 0 && req.TimeoutMillis <= maxClusterTimeoutMs {
+	if req.TimeoutMillis > 0 {
 		timeout = time.Duration(req.TimeoutMillis) * time.Millisecond
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
@@ -278,6 +323,9 @@ func runOfflineDependencies(parentCtx context.Context, raw json.RawMessage, isUp
 		if key == "" {
 			return fail("INVALID_REQUEST", "Each dependency repository entry requires declaredUrl or baseUrl.")
 		}
+		if _, dup := onlineRepos[key]; dup {
+			return failDetails("INVALID_REQUEST", "Duplicate dependency repository connection declaration.", map[string]string{"declaredUrl": key})
+		}
 		onlineRepos[key] = r.Connection
 	}
 	onlineOci := map[string]ociConnectionInput{}
@@ -285,6 +333,9 @@ func runOfflineDependencies(parentCtx context.Context, raw json.RawMessage, isUp
 		key := canonicalDepRepoURL(o.DeclaredURL)
 		if key == "" {
 			return fail("INVALID_REQUEST", "Each dependency OCI registry entry requires declaredUrl.")
+		}
+		if _, dup := onlineOci[key]; dup {
+			return failDetails("INVALID_REQUEST", "Duplicate dependency OCI registry connection declaration.", map[string]string{"declaredUrl": key})
 		}
 		onlineOci[key] = o.Connection
 	}
@@ -320,7 +371,7 @@ func runOfflineDependencies(parentCtx context.Context, raw json.RawMessage, isUp
 		if repoConn, ok := onlineRepos[canonRepo]; ok {
 			rawTgz, ch, digestHex, perr := pullChartArchiveFromRepo(ctx, repoConn, d.Name, verSpec)
 			if perr != nil {
-				return failDetails("DEPENDENCY_VERSION_MISMATCH", "Controlled online repository pull failed: "+sanitizeForDiagnostic(perr.Error(), "", 256), map[string]string{"dependency": d.Name})
+				return dependencyPullErrorEnvelope(perr, d.Name)
 			}
 			artifacts = append(artifacts, loadedArtifact{
 				name:       ch.Name(),
@@ -340,7 +391,7 @@ func runOfflineDependencies(parentCtx context.Context, raw json.RawMessage, isUp
 			}
 			rawTgz, ch, digestHex, perr := pullChartArchiveFromOCI(ctx, effectiveConn, d.Name, verSpec)
 			if perr != nil {
-				return failDetails("DEPENDENCY_VERSION_MISMATCH", "Controlled online OCI pull failed: "+sanitizeForDiagnostic(perr.Error(), "", 256), map[string]string{"dependency": d.Name})
+				return dependencyPullErrorEnvelope(perr, d.Name)
 			}
 			artifacts = append(artifacts, loadedArtifact{
 				name:       ch.Name(),
@@ -486,6 +537,7 @@ func runOfflineDependencies(parentCtx context.Context, raw json.RawMessage, isUp
 	rewrittenMeta.Dependencies = rewrittenDeps
 
 	if req.StrictPins {
+		// StrictPins enforces 1:1 artifact pin matching while permitting shared approved repository/OCI connection tables.
 		for j, used := range usedArtifact {
 			if !used {
 				return failDetails("DEPENDENCY_PIN_CONFLICT", "Unused dependency artifact supplied under strictPins mode.", map[string]string{"artifact": artifacts[j].name})

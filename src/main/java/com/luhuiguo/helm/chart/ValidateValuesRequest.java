@@ -18,4 +18,15 @@ public record ValidateValuesRequest(ChartSource source, ValuesInput values) {
     Objects.requireNonNull(source, "source");
     values = values == null ? ValuesInput.empty() : values;
   }
+
+  /**
+   * Creates a values validation request.
+   *
+   * @param source chart source
+   * @param values caller overrides
+   * @return validate values request
+   */
+  public static ValidateValuesRequest of(ChartSource source, ValuesInput values) {
+    return new ValidateValuesRequest(source, values);
+  }
 }

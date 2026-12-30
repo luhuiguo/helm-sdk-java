@@ -7,6 +7,7 @@ import com.luhuiguo.helm.HelmErrorCode;
 import com.luhuiguo.helm.HelmException;
 import com.luhuiguo.helm.MutationOutcome;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -19,12 +20,6 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicLong;
-import tools.jackson.core.JacksonException;
-import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.ObjectMapper;
-import tools.jackson.databind.json.JsonMapper;
-import tools.jackson.databind.node.ArrayNode;
-import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Single unified JSON wire protocol engine for all Helm SDK operations. Zeroes serialized UTF-8
@@ -32,46 +27,25 @@ import tools.jackson.databind.node.ObjectNode;
  * HelmException} instances with safe structured diagnostics.
  */
 public final class Protocol {
-  static final ObjectMapper MAPPER = JsonMapper.builder().build();
   private static final AtomicLong CALL_IDS = new AtomicLong(1L);
 
   private Protocol() {}
 
-  /**
-   * Allocates a new Jackson {@link ObjectNode}.
-   *
-   * @return empty object node
-   */
-  public static ObjectNode objectNode() {
-    return MAPPER.createObjectNode();
+  static JsonObject objectNode() {
+    return new JsonObject();
   }
 
-  /**
-   * Allocates a new Jackson {@link ArrayNode}.
-   *
-   * @return empty array node
-   */
-  public static ArrayNode arrayNode() {
-    return MAPPER.createArrayNode();
+  static JsonArray arrayNode() {
+    return new JsonArray();
   }
 
-  /**
-   * Executes one named protocol operation over {@code transport} and returns the validated {@code
-   * result} JSON node.
-   *
-   * @param transport native transport
-   * @param operation exact protocol operation name
-   * @param request optional request object (may be {@code null} for zero-arg ops)
-   * @param cancelToken optional cooperative cancellation token
-   * @return validated {@code result} JSON node
-   */
-  public static JsonNode call(
-      NativeTransport transport, String operation, ObjectNode request, CancelToken cancelToken) {
+  static JsonNode call(
+      NativeTransport transport, String operation, JsonObject request, CancelToken cancelToken) {
     Objects.requireNonNull(transport, "transport");
     Objects.requireNonNull(operation, "operation");
 
     long callId = CALL_IDS.getAndIncrement();
-    ObjectNode envelope = MAPPER.createObjectNode();
+    JsonObject envelope = new JsonObject();
     envelope.put("operation", operation);
     envelope.put("callId", callId);
     if (request != null) {
@@ -80,8 +54,8 @@ public final class Protocol {
 
     byte[] payload;
     try {
-      payload = MAPPER.writeValueAsBytes(envelope);
-    } catch (JacksonException ex) {
+      payload = JsonCodec.writeUtf8Bytes(envelope);
+    } catch (IllegalArgumentException ex) {
       throw new HelmException(
           HelmErrorCode.INVALID_REQUEST, "Failed to serialize Helm request JSON.", ex);
     }
@@ -103,8 +77,8 @@ public final class Protocol {
     }
     JsonNode root;
     try {
-      root = MAPPER.readTree(responseBytes);
-    } catch (JacksonException ex) {
+      root = JsonCodec.parseUtf8(responseBytes);
+    } catch (JsonCodec.JsonParseException ex) {
       throw new HelmException(
           HelmErrorCode.PROTOCOL_ERROR, "Native bridge returned malformed JSON.", ex);
     }
@@ -132,10 +106,21 @@ public final class Protocol {
     String message = optionalText(errorNode, "message").orElse("Native Helm operation failed.");
     MutationOutcome outcome =
         optionalText(errorNode, "mutationOutcome").map(Protocol::parseMutationOutcome).orElse(null);
-    int httpStatus = errorNode.path("httpStatus").asInt(0);
+    int httpStatus = safeInt(errorNode.path("httpStatus"), 0);
     String k8sReason = optionalText(errorNode, "k8sReason").orElse(null);
     Map<String, String> details = stringMap(errorNode.get("details"));
     return new HelmException(rawCode, message, outcome, httpStatus, k8sReason, details);
+  }
+
+  private static int safeInt(JsonNode node, int defaultValue) {
+    if (node == null || node.isNull() || node.isMissing()) {
+      return defaultValue;
+    }
+    try {
+      return node.asInt(defaultValue);
+    } catch (ArithmeticException ex) {
+      return defaultValue;
+    }
   }
 
   private static MutationOutcome parseMutationOutcome(String raw) {
@@ -188,16 +173,21 @@ public final class Protocol {
 
   static int requiredInt(JsonNode node, String field) {
     JsonNode value = node.get(field);
-    if (value == null || !value.isIntegralNumber()) {
+    if (value == null || !value.isIntegralNumber() || !value.fitsInLong()) {
       throw new HelmException(
           HelmErrorCode.PROTOCOL_ERROR, "Missing required integer field: " + field);
     }
-    return value.asInt();
+    long v = value.asLong();
+    if (v < Integer.MIN_VALUE || v > Integer.MAX_VALUE) {
+      throw new HelmException(
+          HelmErrorCode.PROTOCOL_ERROR, "Integer field out of 32-bit range: " + field);
+    }
+    return (int) v;
   }
 
   static long requiredLong(JsonNode node, String field) {
     JsonNode value = node.get(field);
-    if (value == null || !value.isIntegralNumber()) {
+    if (value == null || !value.isIntegralNumber() || !value.fitsInLong()) {
       throw new HelmException(
           HelmErrorCode.PROTOCOL_ERROR, "Missing required long field: " + field);
     }
@@ -206,16 +196,16 @@ public final class Protocol {
 
   static OptionalInt optionalPositiveInt(JsonNode node, String field) {
     JsonNode value = node.get(field);
-    if (value == null || value.isNull() || !value.isIntegralNumber()) {
+    if (value == null || value.isNull() || !value.isIntegralNumber() || !value.fitsInLong()) {
       return OptionalInt.empty();
     }
-    int v = value.asInt();
-    return v > 0 ? OptionalInt.of(v) : OptionalInt.empty();
+    long v = value.asLong();
+    return v > 0L && v <= Integer.MAX_VALUE ? OptionalInt.of((int) v) : OptionalInt.empty();
   }
 
   static OptionalLong optionalPositiveLong(JsonNode node, String field) {
     JsonNode value = node.get(field);
-    if (value == null || value.isNull() || !value.isIntegralNumber()) {
+    if (value == null || value.isNull() || !value.isIntegralNumber() || !value.fitsInLong()) {
       return OptionalLong.empty();
     }
     long v = value.asLong();
@@ -223,7 +213,15 @@ public final class Protocol {
   }
 
   static Optional<Instant> optionalInstant(JsonNode node, String field) {
-    return optionalText(node, field).map(Instant::parse);
+    return optionalText(node, field)
+        .map(raw -> {
+          try {
+            return Instant.parse(raw);
+          } catch (DateTimeParseException ex) {
+            throw new HelmException(
+                HelmErrorCode.PROTOCOL_ERROR, "Invalid timestamp in field: " + field, ex);
+          }
+        });
   }
 
   static byte[] requiredBase64(JsonNode node, String field) {
@@ -293,11 +291,8 @@ public final class Protocol {
    * @return JSON object text
    */
   public static String encodeValuesMap(Map<String, Object> values) {
-    try {
-      return MAPPER.writeValueAsString(values);
-    } catch (JacksonException ex) {
-      throw new IllegalArgumentException("Values map contains non-JSON-serializable entries", ex);
-    }
+    Objects.requireNonNull(values, "values");
+    return JsonCodec.writeGenericObject(values);
   }
 
   /**
@@ -308,16 +303,16 @@ public final class Protocol {
    */
   public static Map<String, Object> decodeValuesMap(String valuesJson) {
     try {
-      return genericMap(MAPPER.readTree(valuesJson));
-    } catch (JacksonException ex) {
+      return genericMap(JsonCodec.parse(valuesJson));
+    } catch (JsonCodec.JsonParseException ex) {
       throw new IllegalStateException("Failed to decode stored values JSON", ex);
     }
   }
 
   static JsonNode readTree(String json) {
     try {
-      return MAPPER.readTree(json);
-    } catch (JacksonException ex) {
+      return JsonCodec.parse(json);
+    } catch (JsonCodec.JsonParseException ex) {
       throw new IllegalStateException("Failed to parse stored JSON", ex);
     }
   }
@@ -343,6 +338,9 @@ public final class Protocol {
       return node.asBoolean();
     }
     if (node.isIntegralNumber()) {
+      if (!node.fitsInLong()) {
+        return node.asBigInteger();
+      }
       long v = node.asLong();
       if (v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE) {
         return Integer.valueOf((int) v);
@@ -355,8 +353,8 @@ public final class Protocol {
     return node.asString();
   }
 
-  static void putStringArray(ObjectNode parent, String field, Iterable<String> values) {
-    ArrayNode arr = MAPPER.createArrayNode();
+  static void putStringArray(JsonObject parent, String field, Iterable<String> values) {
+    JsonArray arr = new JsonArray();
     for (String value : values) {
       arr.add(value);
     }
@@ -365,11 +363,11 @@ public final class Protocol {
     }
   }
 
-  static void putStringMap(ObjectNode parent, String field, Map<String, String> map) {
+  static void putStringMap(JsonObject parent, String field, Map<String, String> map) {
     if (map == null || map.isEmpty()) {
       return;
     }
-    ObjectNode obj = MAPPER.createObjectNode();
+    JsonObject obj = new JsonObject();
     for (Map.Entry<String, String> e : map.entrySet()) {
       obj.put(e.getKey(), e.getValue());
     }

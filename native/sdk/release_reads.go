@@ -17,9 +17,11 @@ import (
 	v2 "helm.sh/helm/v4/pkg/chart/v2"
 	v2util "helm.sh/helm/v4/pkg/chart/v2/util"
 	v1release "helm.sh/helm/v4/pkg/release/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	syaml "sigs.k8s.io/yaml"
 )
@@ -153,30 +155,36 @@ func handleListReleases(ctx context.Context, raw json.RawMessage) envelope {
 	lister.Filter = req.Filter
 	lister.Selector = req.Selector
 	if len(req.Statuses) == 0 {
-		lister.Deployed = true
-		lister.Failed = true
-		lister.Pending = true
+		lister.StateMask = action.ListDeployed | action.ListFailed |
+			action.ListPendingInstall | action.ListPendingUpgrade | action.ListPendingRollback
 	} else {
+		var mask action.ListStates
 		for _, s := range req.Statuses {
 			switch normalizeStatus(s) {
 			case "DEPLOYED":
-				lister.Deployed = true
+				mask |= action.ListDeployed
 			case "FAILED":
-				lister.Failed = true
+				mask |= action.ListFailed
 			case "UNINSTALLED":
-				lister.Uninstalled = true
+				mask |= action.ListUninstalled
 			case "SUPERSEDED":
-				lister.Superseded = true
+				mask |= action.ListSuperseded
 			case "UNINSTALLING":
-				lister.Uninstalling = true
-			case "PENDING_INSTALL", "PENDING_UPGRADE", "PENDING_ROLLBACK", "PENDING":
-				lister.Pending = true
+				mask |= action.ListUninstalling
+			case "PENDING_INSTALL":
+				mask |= action.ListPendingInstall
+			case "PENDING_UPGRADE":
+				mask |= action.ListPendingUpgrade
+			case "PENDING_ROLLBACK":
+				mask |= action.ListPendingRollback
+			case "PENDING":
+				mask |= action.ListPendingInstall | action.ListPendingUpgrade | action.ListPendingRollback
 			default:
 				return failDetails("INVALID_REQUEST", "Unsupported release status filter.", map[string]string{"status": s})
 			}
 		}
+		lister.StateMask = mask
 	}
-	lister.SetStateMask()
 	// Fetch all matched releases and apply deterministic sorting & paging ourselves
 	// so we are insulated from upstream Helm v4.3.3 ByDateAsc/ByDateDesc inversion.
 	lister.All = true
@@ -436,7 +444,7 @@ type releaseValuesResult struct {
 	Revision   int               `json:"revision"`
 	Mode       string            `json:"mode"`
 	Values     map[string]any    `json:"values"`
-	ValuesJSON string            `json:"valuesJson"`
+	ValuesJSON string            `json:"valuesJson,omitempty"`
 }
 
 func handleGetReleaseValues(ctx context.Context, raw json.RawMessage) envelope {
@@ -491,12 +499,11 @@ func handleGetReleaseValues(ctx context.Context, raw json.RawMessage) envelope {
 		return fail("OUTPUT_LIMIT", "Release values exceed 8 MiB limit.")
 	}
 	return okEnvelope(releaseValuesResult{
-		Cluster:    session.clusterInfo(),
-		Release:    req.Release,
-		Revision:   v1Rel.Version,
-		Mode:       mode,
-		Values:     vals,
-		ValuesJSON: string(encoded),
+		Cluster:  session.clusterInfo(),
+		Release:  req.Release,
+		Revision: v1Rel.Version,
+		Mode:     mode,
+		Values:   vals,
 	})
 }
 
@@ -851,10 +858,6 @@ func handleGetReleaseReadiness(ctx context.Context, raw json.RawMessage) envelop
 	if err != nil {
 		return fail("CLUSTER_ERROR", "Stored release manifest could not be parsed.")
 	}
-	cs, err := session.clientset()
-	if err != nil {
-		return classifyClusterError(session, err, false)
-	}
 	dyn, err := session.dynamicClient()
 	if err != nil {
 		return classifyClusterError(session, err, false)
@@ -879,6 +882,9 @@ func handleGetReleaseReadiness(ctx context.Context, raw json.RawMessage) envelop
 			Name:       doc.Name,
 			Conditions: []deploymentConditionDTO{},
 		}
+		var liveObj *unstructured.Unstructured
+		var getErr error
+		var mappingErr error
 		gv, gvErr := schema.ParseGroupVersion(doc.APIVersion)
 		if gvErr != nil {
 			rObs.State = "UNKNOWN"
@@ -887,14 +893,13 @@ func handleGetReleaseReadiness(ctx context.Context, raw json.RawMessage) envelop
 			complete = false
 			allReady = false
 		} else if mapping, mapErr := mapper.RESTMapping(schema.GroupKind{Group: gv.Group, Kind: doc.Kind}, gv.Version); mapErr != nil {
+			mappingErr = mapErr
 			rObs.State = "UNKNOWN"
 			rObs.Status = "UNKNOWN"
 			rObs.Message = "Resource REST mapping unavailable"
 			complete = false
 			allReady = false
 		} else {
-			var liveObj *unstructured.Unstructured
-			var getErr error
 			if mapping.Scope.Name() == "namespace" {
 				liveObj, getErr = dyn.Resource(mapping.Resource).Namespace(doc.Namespace).Get(session.ctx, doc.Name, metav1.GetOptions{})
 			} else {
@@ -948,7 +953,7 @@ func handleGetReleaseReadiness(ctx context.Context, raw json.RawMessage) envelop
 		}
 		resourceObs = append(resourceObs, rObs)
 
-		// 2. Preserve rich Deployment-specific projection for apps/v1/Deployment.
+		// 2. Preserve rich Deployment-specific projection for apps/v1/Deployment without a duplicate GET.
 		if doc.APIVersion != "apps/v1" || doc.Kind != "Deployment" {
 			otherKinds++
 			continue
@@ -959,13 +964,12 @@ func handleGetReleaseReadiness(ctx context.Context, raw json.RawMessage) envelop
 			Namespace:  doc.Namespace,
 			Name:       doc.Name,
 		}
-		dep, err := cs.AppsV1().Deployments(doc.Namespace).Get(session.ctx, doc.Name, metav1.GetOptions{})
-		if err != nil {
+		if gvErr != nil || mappingErr != nil || getErr != nil || liveObj == nil {
 			switch {
-			case apierrors.IsNotFound(err):
+			case apierrors.IsNotFound(getErr):
 				obs.State = "MISSING"
 				obs.Reason = "RESOURCE_NOT_FOUND"
-			case apierrors.IsForbidden(err):
+			case apierrors.IsForbidden(getErr):
 				obs.State = "FORBIDDEN"
 				obs.Reason = "ACCESS_DENIED"
 				complete = false
@@ -974,6 +978,14 @@ func handleGetReleaseReadiness(ctx context.Context, raw json.RawMessage) envelop
 				obs.Reason = "OBSERVATION_FAILED"
 				complete = false
 			}
+			observations = append(observations, obs)
+			continue
+		}
+		var dep appsv1.Deployment
+		if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(liveObj.Object, &dep); convErr != nil {
+			obs.State = "UNKNOWN"
+			obs.Reason = "OBSERVATION_FAILED"
+			complete = false
 			observations = append(observations, obs)
 			continue
 		}
