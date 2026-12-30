@@ -1,6 +1,6 @@
 # Maven Central 发布手册
 
-`com.luhuiguo.helm:helm-sdk-java:0.1.0` 已在 Maven Central 正式发布；当前本地准备中的下一版本 `0.1.1` 尚未推送、打标签或发布。每个正式版本发布前均须核实真实提交、版本标签、Apache-2.0 许可、开发者信息及六平台原生验收结果。Java 主 JAR（内置纯 Java 零依赖 RFC 8259 JSON 编解码器，无任何第三方传递依赖与 Shade 重定位开销）加六个 `native-<os>-<arch>` classifier 一次发布，确认均可从 Central 下载后，再单独发布 `all/pom.xml` 聚合 POM（不重复打包二进制）。
+`com.luhuiguo.helm:helm-sdk-java` 与 `com.luhuiguo.helm:helm-sdk-java-all` 的 `0.1.0` 和 `0.1.1` 版本均已在 Maven Central 正式发布。其中 `0.1.1`（tag `v0.1.1`，commit `ec95a0d867935c0b23c8d97235f788819c6a29b4`）已完成六平台全绿 CI（[Run 52723671171](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52723671171)），主 JAR 与全部 6 个 native classifier（[Run 52762630893](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52762630893)）及聚合 POM `helm-sdk-java-all:0.1.1`（[Run 52775348297](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52775348297)）均已发布并确认在 `repo1.maven.org` 可正常拉取。每个正式版本发布前均须核实真实提交、版本标签、Apache-2.0 许可、开发者信息及六平台原生验收结果。Java 主 JAR（内置纯 Java 零依赖 RFC 8259 JSON 编解码器，无任何第三方传递依赖与 Shade 重定位开销）加六个 `native-<os>-<arch>` classifier 一次发布，确认均可从 Central 下载后，再单独发布 `all/pom.xml` 聚合 POM（不重复打包二进制）。
 
 ## 账户与命名空间准备
 

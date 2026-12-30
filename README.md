@@ -1,10 +1,16 @@
 # Helm SDK Java
 
+[![CI](https://github.com/luhuiguo/helm-sdk-java/actions/workflows/ci.yml/badge.svg)](https://github.com/luhuiguo/helm-sdk-java/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/com.luhuiguo.helm/helm-sdk-java)](https://central.sonatype.com/artifact/com.luhuiguo.helm/helm-sdk-java)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Java](https://img.shields.io/badge/Java-22%2B-orange.svg)](https://openjdk.org/projects/jdk/22/)
+[![Helm Go SDK](https://img.shields.io/badge/Helm%20SDK-v4.3.3-0f1689.svg)](https://helm.sh/docs/sdk/gosdk/)
+
 General-purpose Java 22+ bindings for the official [Helm Go SDK](https://helm.sh/docs/sdk/gosdk/) (`helm.sh/helm/v4` **v4.3.3**) via the stable Foreign Function & Memory (FFM) API. Zero runtime dependencies (built-in strict RFC 8259 internal JSON codec, no Jackson shading), no Helm CLI subprocess, no JNA, and no runtime binary downloads.
 
-[中文说明](README.zh-CN.md) · [Usage Guide](docs/usage.md) · [API Reference](docs/api-reference.md) · [Architecture](docs/architecture.md) · [Capability coverage](docs/helm-go-sdk-coverage.md) · [Acceptance](docs/acceptance.md) · [Publishing](docs/publishing.md)
+[中文说明](README.zh-CN.md) · [Usage Guide](docs/usage.md) · [中文使用指南](docs/usage.zh-CN.md) · [API Reference](docs/api-reference.md) · [Architecture](docs/architecture.md) · [Capability coverage](docs/helm-go-sdk-coverage.md) · [Acceptance](docs/acceptance.md) · [Publishing](docs/publishing.md)
 
-**Release line:** `0.1.1` (prepared locally; see [publishing](docs/publishing.md)). Exposes **46 named protocol operations** over C ABI v1 (`helm_sdk_abi_version() == 1`) organized into focused modular subpackages, combining a general-purpose Helm v4 SDK core with an optional composable `GuardrailPolicy` layer.
+**Release status:** `0.1.1` (core, all six native platform classifiers, and `helm-sdk-java-all`) is published on Maven Central ([CI Run 52723671171](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52723671171), [Release Run 52762630893](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52762630893), [Aggregate POM Run 52775348297](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52775348297)). Exposes **46 named protocol operations** over C ABI v1 (`helm_sdk_abi_version() == 1`) organized into focused modular subpackages, combining a general-purpose Helm v4 SDK core with an optional composable `GuardrailPolicy` layer.
 
 ## Capability summary
 
@@ -17,11 +23,17 @@ General-purpose Java 22+ bindings for the official [Helm Go SDK](https://helm.sh
 | `helm.dependencies()` | `list`, `buildLocked`, and `update` (with `CancelToken` overloads) supporting zero-network offline assembly (classic, `oci://`, and `file://` local subchart directories) as well as controlled online resolution via explicit per-repository `RepositoryConnection` / `OciRegistryConnection` bindings (zero ambient config). |
 | `helm.provenance()` | Explicit OpenPGP `verify`, `sign`, and in-memory one-step `packageAndSign` supporting primary signing keys, Certify-only primaries with Signing subkeys, offline GNU dummy primaries, legacy binary keyrings, concatenated multi-block ASCII-armored keyrings, GnuPG 2.1+ `.kbx` keyboxes, `signerIdentities`, optional `verificationTime`, and heap key zeroing. |
 
-Windows amd64 and Linux amd64 pass native, C ABI, FFM, and standalone classpath/JPMS packaged-JAR gates against local synthetic fixtures; Linux amd64 packaged JARs passed a 14-phase live Kubernetes acceptance suite against a disposable local k3s `v1.37.4+k3s1` cluster, and Windows amd64 packaged JARs passed a 12-phase live out-of-window Kubernetes `v1.32.9` acceptance suite. Live PostgreSQL SQL storage, newer out-of-window Kubernetes clusters (`1.38+`), real external registries/repositories, the remaining four OS/architecture CI platforms, and minimum JDK 22 runtime execution remain separate verification gates recorded in [acceptance](docs/acceptance.md).
+All six OS/architecture platforms pass GitHub Actions CI native build, C ABI smoke, real Java FFM tests, and standalone classpath/JPMS packaged-JAR gates on `v0.1.1` ([Run 52723671171](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52723671171)), including minimum **JDK 22** runtime verification on `linux-amd64` packaged JARs. Linux amd64 packaged JARs also passed a 14-phase live Kubernetes acceptance suite against a disposable local k3s `v1.37.4+k3s1` cluster, and Windows amd64 packaged JARs passed a 12-phase live out-of-window Kubernetes `v1.32.9` acceptance suite. Live PostgreSQL SQL storage, newer out-of-window Kubernetes clusters (`1.38+`), and real external registries/repositories remain separate verification gates recorded in [acceptance](docs/acceptance.md).
 
 ## Maven dependencies
 
 Maven coordinates (`0.1.1`). The core JAR has **zero runtime transitive dependencies** (~415 KB unshaded) and declares `Automatic-Module-Name: com.luhuiguo.helm`; each native companion declares `Automatic-Module-Name: com.luhuiguo.helm.runtime.<os>.<arch>` to prevent JPMS collisions.
+
+There are **two ways to declare dependencies**:
+
+### Option 1: Core + specific platform classifier(s) (recommended for production)
+
+Smallest image/deployment footprint—bundle only the runtime(s) you deploy to:
 
 ```xml
 <dependency>
@@ -37,18 +49,38 @@ Maven coordinates (`0.1.1`). The core JAR has **zero runtime transitive dependen
 </dependency>
 ```
 
-| Runtime | Classifier | JPMS module name | Current acceptance |
+### Option 2: Convenience aggregate POM (`helm-sdk-java-all`)
+
+Automatically pulls the core JAR plus all six native companion JARs (no duplicate native binaries). Useful for local development or multi-platform desktop/CLI tools:
+
+```xml
+<dependency>
+  <groupId>com.luhuiguo.helm</groupId>
+  <artifactId>helm-sdk-java-all</artifactId>
+  <version>0.1.1</version>
+  <type>pom</type>
+</dependency>
+```
+
+| Runtime | Classifier | JPMS module name | Current acceptance (`v0.1.1`) |
 | --- | --- | --- | --- |
-| Linux x86-64 | `native-linux-amd64` | `com.luhuiguo.helm.runtime.linux.amd64` | Native, FFM, classpath & JPMS JAR smoke verified |
-| Linux ARM64 | `native-linux-arm64` | `com.luhuiguo.helm.runtime.linux.arm64` | Mapping only; native CI pending |
-| Windows x86-64 | `native-windows-amd64` | `com.luhuiguo.helm.runtime.windows.amd64` | Native, FFM, classpath & JPMS JAR smoke verified |
-| Windows ARM64 | `native-windows-arm64` | `com.luhuiguo.helm.runtime.windows.arm64` | Mapping only; native CI pending |
-| macOS Intel | `native-darwin-amd64` | `com.luhuiguo.helm.runtime.darwin.amd64` | Mapping only; native CI pending |
-| macOS Apple Silicon | `native-darwin-arm64` | `com.luhuiguo.helm.runtime.darwin.arm64` | Mapping only; native CI pending |
+| Linux x86-64 | `native-linux-amd64` | `com.luhuiguo.helm.runtime.linux.amd64` | CI native, FFM, classpath/JPMS & JDK 22 JAR smoke + live k3s `v1.37.4` |
+| Linux ARM64 | `native-linux-arm64` | `com.luhuiguo.helm.runtime.linux.arm64` | CI native, FFM, classpath & JPMS JAR smoke verified |
+| Windows x86-64 | `native-windows-amd64` | `com.luhuiguo.helm.runtime.windows.amd64` | CI native, FFM, classpath & JPMS JAR smoke + live K8s `v1.32.9` |
+| Windows ARM64 | `native-windows-arm64` | `com.luhuiguo.helm.runtime.windows.arm64` | CI native, FFM, classpath & JPMS JAR smoke verified |
+| macOS Intel | `native-darwin-amd64` | `com.luhuiguo.helm.runtime.darwin.amd64` | CI native, FFM, classpath & JPMS JAR smoke verified |
+| macOS Apple Silicon | `native-darwin-arm64` | `com.luhuiguo.helm.runtime.darwin.arm64` | CI native, FFM, classpath & JPMS JAR smoke verified |
 
 ## Quick start
 
-Every domain client provides both explicit immutable `*Request` builders (for request reuse, auditability, and `CancelToken` cancellation) and concise lambda/direct `default` convenience overloads:
+Every domain client supports **two API call styles**—pick whichever fits each call site:
+
+| Style | Best for | Example pattern |
+| --- | --- | --- |
+| **Concise lambda / direct `default` overloads** | Everyday calls, quick inline DSL | `helm.charts().template(chart, "demo", "sandbox", req -> req.strict(true))` |
+| **Explicit immutable `*Request` builders** | Request reuse, auditability, `CancelToken` cancellation | `var req = TemplateRequest.builder(chart, "demo", "sandbox").strict(true).build();` |
+
+See the [Usage Guide](docs/usage.md) ([中文](docs/usage.zh-CN.md)) for end-to-end examples of both styles across every domain client:
 
 ```java
 import com.luhuiguo.helm.ChartSource;

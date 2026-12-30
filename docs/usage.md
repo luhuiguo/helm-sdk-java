@@ -2,15 +2,17 @@
 
 This guide covers end-to-end usage of **Helm SDK Java (`0.1.1`)** across local chart workflows, Kubernetes release management, compliance guardrails, classic repositories, OCI 1.1 registries & referrers, dependencies, OpenPGP provenance, and production runtime configuration.
 
-See also: [API Reference](api-reference.md) · [Architecture](architecture.md) · [Helm Go SDK Coverage](helm-go-sdk-coverage.md)
+See also: [中文使用指南](usage.zh-CN.md) · [API Reference](api-reference.md) · [Architecture](architecture.md) · [Helm Go SDK Coverage](helm-go-sdk-coverage.md)
 
 ---
 
 ## 1. Dependencies & JVM Setup
 
-### Maven coordinates
+### Maven coordinates (two dependency options)
 
-Add the zero-dependency core JAR (`~415 KB`) plus the native companion classifier(s) for your target platform(s):
+#### Option 1: Core + specific platform classifier(s) (recommended for production)
+
+Add the zero-dependency core JAR (`~415 KB`) plus the native companion classifier(s) for your target platform(s) to keep deployment images minimal:
 
 ```xml
 <dependency>
@@ -26,7 +28,9 @@ Add the zero-dependency core JAR (`~415 KB`) plus the native companion classifie
 </dependency>
 ```
 
-Or depend on the convenience aggregate POM to pull the core plus all six platform companions (`linux-amd64`, `linux-arm64`, `windows-amd64`, `windows-arm64`, `darwin-amd64`, `darwin-arm64`):
+#### Option 2: Convenience aggregate POM (`helm-sdk-java-all`)
+
+Or depend on the convenience aggregate POM to pull the core plus all six platform companions (`linux-amd64`, `linux-arm64`, `windows-amd64`, `windows-arm64`, `darwin-amd64`, `darwin-arm64`). Ideal for local development or multi-platform tools:
 
 ```xml
 <dependency>
@@ -36,6 +40,15 @@ Or depend on the convenience aggregate POM to pull the core plus all six platfor
   <type>pom</type>
 </dependency>
 ```
+
+### Two API call styles
+
+Every domain client (`charts()`, `releases(conn)`, `repositories(conn)`, `oci(conn)`, `dependencies()`, `provenance()`) exposes both styles side by side:
+
+| Style | When to use | Notes |
+| --- | --- | --- |
+| **Concise lambda / direct `default` overloads** | Everyday inline calls | e.g. `releases.install(ref, chart, req -> req.values(values).createNamespace(true))` |
+| **Explicit immutable `*Request` builders** | Reusable request specs, audit logging, `CancelToken` cancellation | e.g. `var req = InstallRequest.builder(ref, chart).values(values).build(); releases.install(req, token);` |
 
 ### Required JVM flags (Java 22+)
 

@@ -1,6 +1,6 @@
 # Publishing to Maven Central
 
-The public GitHub repository is `https://github.com/luhuiguo/helm-sdk-java`. Release `0.1.0` is published on Maven Central; the next release (`0.1.1`) is currently prepared locally and has not yet been pushed, tagged, or published. Do not release snapshots as stable versions, skip missing native platforms, or upload unreviewed source.
+The public GitHub repository is `https://github.com/luhuiguo/helm-sdk-java`. Releases `0.1.0` and `0.1.1` are published on Maven Central. For `0.1.1` (tag `v0.1.1` at `ec95a0d867935c0b23c8d97235f788819c6a29b4`), the six-platform CI matrix passed ([Run 52723671171](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52723671171)), the core and all six native classifiers are published on Maven Central ([Run 52762630893](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52762630893)), and `helm-sdk-java-all:0.1.1` is published and verified live on `repo1.maven.org` ([Run 52775348297](https://github.com/luhuiguo/helm-sdk-java/actions/runs/52775348297)). Do not release snapshots as stable versions, skip missing native platforms, or upload unreviewed source.
 
 ## Account and signing
 

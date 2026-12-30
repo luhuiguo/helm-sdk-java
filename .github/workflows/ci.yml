@@ -5,7 +5,27 @@ name: Native and Java CI
 on:
   push:
     branches: [main]
+    # Keep README.md, README.zh-CN.md, and docs/usage.md watched because
+    # ErgonomicApiTest compiles their embedded Java snippets.
+    paths-ignore:
+      - 'docs/acceptance.md'
+      - 'docs/api-reference.md'
+      - 'docs/architecture.md'
+      - 'docs/helm-go-sdk-coverage.md'
+      - 'docs/publishing.md'
+      - 'docs/publishing.zh-CN.md'
+      - 'docs/usage.zh-CN.md'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - 'docs/acceptance.md'
+      - 'docs/api-reference.md'
+      - 'docs/architecture.md'
+      - 'docs/helm-go-sdk-coverage.md'
+      - 'docs/publishing.md'
+      - 'docs/publishing.zh-CN.md'
+      - 'docs/usage.zh-CN.md'
+      - 'LICENSE'
   workflow_dispatch:
 
 permissions:
