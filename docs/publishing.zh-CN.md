@@ -36,4 +36,4 @@
 
 ## GitHub Actions 受控发布流程
 
-在 GitHub Settings → Environments 中创建受保护的 `central` 环境（配置审批人与仅限正式 tag 规则），添加 Environment Secrets：`CENTRAL_TOKEN_USERNAME`、`CENTRAL_TOKEN_PASSWORD`、`GPG_PRIVATE_KEY`（ASCII armor 私钥）和 `GPG_PASSPHRASE`。常规六平台 CI 不接触任何发布凭据。本地生成专用签名密钥（如 `gpg --full-generate-key`，建议 RSA 4096）并妥善备份私钥与吊销证书后，仅通过本地安全流程导入 Secrets。正式 tag 对应的六平台 CI 全绿后，手动触发 `.github/workflows/release.yml`，工作流会校验 tag、`pom.xml`/`all/pom.xml` 的 `<scm><tag>`、六平台产物哈希与独立声明，并在人工确认后上传至 Central Portal 等待最终手动发布。
+在 GitHub Settings → Environments 中创建受保护的 `central` 环境（配置审批人与仅限正式 tag 规则），添加 Environment Secrets：`CENTRAL_TOKEN_USERNAME`、`CENTRAL_TOKEN_PASSWORD`、`GPG_PRIVATE_KEY`（ASCII armor 私钥）和 `GPG_PASSPHRASE`。常规六平台 CI 不接触任何发布凭据。本地生成专用签名密钥（如 `gpg --full-generate-key`，建议 RSA 4096）并妥善备份私钥与吊销证书后，仅通过本地安全流程导入 Secrets。正式 tag 对应的六平台 CI 全绿后，手动触发 `.github/workflows/release.yml`，工作流会校验 tag、`pom.xml`/`all/pom.xml` 的 `<scm><tag>`、六平台产物哈希与独立声明，并在人工确认后上传至 Central Portal 等待最终手动发布；待主包与六个 classifier 在 Maven Central 正式可拉取后，再手动触发 `.github/workflows/release-all.yml`（会先在线校验 7 个制品均已发布并在隔离缓存中验证解析），经审批后签名上传 `helm-sdk-java-all` 聚合 POM 等待人工发布。

@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# This workflow stages the aggregate helm-sdk-java-all POM in Central after the
+# exact core and all six native classifier artifacts are live on Maven Central.
+# It never publishes automatically (autoPublish=false).
+name: Stage Maven Central aggregate POM
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published stable Maven version (X.Y.Z) whose core and six native classifiers are live on Central'
+        required: true
+        type: string
+      confirm_stage:
+        description: 'Authorize signing and upload of helm-sdk-java-all for Central validation (not public publishing)'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: central-release-all
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release tag and live Maven Central artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - name: Verify release tag on main and Central availability
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          CONFIRM_STAGE: ${{ inputs.confirm_stage }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.error
+          import urllib.request
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+          def head_status(url):
+              req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "helm-sdk-java-release-all/1.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      length = int(resp.headers.get("Content-Length") or "0")
+                      return resp.status, length
+              except urllib.error.HTTPError as err:
+                  return err.code, 0
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          version = os.environ["RELEASE_VERSION"]
+          ref = os.environ["GITHUB_REF"]
+          require(repo.lower() == "luhuiguo/helm-sdk-java", "Release is limited to the canonical repository.")
+          require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and os.environ["CONFIRM_STAGE"] == "true",
+                  "Manual release authorization is required.")
+          require(len(version) <= 50 and re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version) is not None,
+                  "Expected a stable semantic version X.Y.Z.")
+          require(ref in {"refs/heads/main", f"refs/tags/v{version}"},
+                  f"Dispatch from main or refs/tags/v{version}.")
+
+          base = f"/repos/{repo}"
+          repo_info = api(base)
+          require(repo_info["default_branch"] == "main", "Review the release branch policy before releasing.")
+          commit = api(f"{base}/commits/v{version}")["sha"]
+          require(re.fullmatch(r"[0-9a-f]{40}", commit) is not None, "Invalid release commit.")
+          if ref == f"refs/tags/v{version}":
+              require(os.environ["GITHUB_SHA"] == commit, "Release tag does not match dispatch commit.")
+          ancestry = api(f"{base}/compare/{commit}...main?per_page=1")
+          require(ancestry["status"] in {"ahead", "identical"} and ancestry["merge_base_commit"]["sha"] == commit,
+                  "The reviewed tag must point to a commit on main.")
+
+          central_base = f"https://repo1.maven.org/maven2/com/luhuiguo/helm/helm-sdk-java/{version}"
+          platforms = [f"{os_name}-{arch}" for os_name in ("linux", "windows", "darwin") for arch in ("amd64", "arm64")]
+          required_files = [
+              f"helm-sdk-java-{version}.pom",
+              f"helm-sdk-java-{version}.pom.asc",
+              f"helm-sdk-java-{version}.jar",
+              f"helm-sdk-java-{version}.jar.asc",
+              f"helm-sdk-java-{version}-sources.jar",
+              f"helm-sdk-java-{version}-javadoc.jar",
+          ]
+          for platform in platforms:
+              required_files.append(f"helm-sdk-java-{version}-native-{platform}.jar")
+              required_files.append(f"helm-sdk-java-{version}-native-{platform}.jar.asc")
+
+          verified = []
+          for name in required_files:
+              status, length = head_status(f"{central_base}/{name}")
+              require(status == 200 and length > 0, f"Required Central artifact is unavailable ({status}): {name}")
+              verified.append((name, length))
+
+          all_pom_url = f"https://repo1.maven.org/maven2/com/luhuiguo/helm/helm-sdk-java-all/{version}/helm-sdk-java-all-{version}.pom"
+          all_status, _ = head_status(all_pom_url)
+          require(all_status == 404, f"helm-sdk-java-all:{version} already exists on Maven Central (HTTP {all_status}).")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"commit={commit}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## Live Central prerequisites verified\nVersion: `{version}`\n\nTag commit: `{commit}`\n\n")
+              for name, length in verified:
+                  summary.write(f"- `{name}`: HTTP 200 ({length} bytes)\n")
+              summary.write(f"- `helm-sdk-java-all-{version}.pom`: HTTP 404 (not yet published)\n")
+          PY
+
+  stage:
+    name: Sign and stage helm-sdk-java-all POM
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Repository administrators must preconfigure required reviewers.
+    # Do not put publication credentials in repository-wide secrets.
+    environment: central
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
+      - name: Recheck tag, all/pom.xml coordinates, and Central status after approval
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          EXPECTED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import urllib.error
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+          def head_status(url):
+              req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "helm-sdk-java-release-all/1.0"})
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status
+              except urllib.error.HTTPError as err:
+                  return err.code
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = f"/repos/{repo}"
+          version = os.environ["RELEASE_VERSION"]
+          commit = os.environ["EXPECTED_COMMIT"]
+          require(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == commit,
+                  "Checked-out commit does not match verified tag commit.")
+          require(api(f"{base}/commits/v{version}")["sha"] == commit, "Release tag changed while approval was pending.")
+          ancestry = api(f"{base}/compare/{commit}...main?per_page=1")
+          require(ancestry["status"] in {"ahead", "identical"} and ancestry["merge_base_commit"]["sha"] == commit,
+                  "The tag is no longer on main.")
+
+          all_pom_url = f"https://repo1.maven.org/maven2/com/luhuiguo/helm/helm-sdk-java-all/{version}/helm-sdk-java-all-{version}.pom"
+          require(head_status(all_pom_url) == 404, f"helm-sdk-java-all:{version} is already published on Central.")
+
+          ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+          all_pom = ET.parse("all/pom.xml").getroot()
+          require(all_pom.findtext("m:groupId", namespaces=ns) == "com.luhuiguo.helm" and
+                  all_pom.findtext("m:artifactId", namespaces=ns) == "helm-sdk-java-all" and
+                  all_pom.findtext("m:version", namespaces=ns) == version and
+                  all_pom.findtext("m:packaging", namespaces=ns) == "pom",
+                  "all/pom.xml coordinates/version/packaging must match the reviewed tag.")
+          require(all_pom.findtext("m:scm/m:tag", namespaces=ns) == "v" + version,
+                  "all/pom.xml <scm><tag> must equal v" + version)
+
+          platforms = [f"{os_name}-{arch}" for os_name in ("linux", "windows", "darwin") for arch in ("amd64", "arm64")]
+          actual_deps = [
+              (
+                  dep.findtext("m:groupId", namespaces=ns),
+                  dep.findtext("m:artifactId", namespaces=ns),
+                  dep.findtext("m:version", namespaces=ns),
+                  dep.findtext("m:classifier", namespaces=ns),
+              )
+              for dep in all_pom.findall("m:dependencies/m:dependency", ns)
+          ]
+          expected_deps = [
+              ("${project.groupId}", "helm-sdk-java", "${project.version}", classifier)
+              for classifier in [None, *(f"native-{p}" for p in platforms)]
+          ]
+          require(sorted(actual_deps, key=str) == sorted(expected_deps, key=str),
+                  "all/pom.xml must depend on exactly helm-sdk-java core and all six native classifiers.")
+
+          profiles = all_pom.findall("m:profiles/m:profile", ns)
+          release = [profile for profile in profiles if profile.findtext("m:id", namespaces=ns) == "central-release"]
+          require(len(release) == 1, "Missing explicit central-release profile in all/pom.xml.")
+          plugins = release[0].findall("m:build/m:plugins/m:plugin", ns)
+          central = [plugin for plugin in plugins
+                     if plugin.findtext("m:groupId", namespaces=ns) == "org.sonatype.central" and
+                     plugin.findtext("m:artifactId", namespaces=ns) == "central-publishing-maven-plugin"]
+          require(len(central) == 1 and
+                  central[0].findtext("m:configuration/m:autoPublish", namespaces=ns) == "false" and
+                  central[0].findtext("m:configuration/m:publishingServerId", namespaces=ns) == "central",
+                  "Central must use manual publishing and the central server ID.")
+          PY
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: x64
+          overwrite-settings: false
+      - name: Resolve all seven dependencies directly from Maven Central in an isolated cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          isolated_repo="$RUNNER_TEMP/central-verify-m2"
+          rm -rf "$isolated_repo"
+          mvn -B -ntp -C "-Dmaven.repo.local=$isolated_repo" -f all/pom.xml \
+            org.apache.maven.plugins:maven-dependency-plugin:3.8.1:resolve
+          mvn -B -ntp -f all/pom.xml -Pcentral-release -Dhelm.sdk.release.ready=true -Dgpg.skip=true verify
+      - name: Prepare isolated Maven Central settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$RUNNER_TEMP/helm-central-settings"
+      - name: Import protected signing key and configure Central
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: x64
+          server-id: central
+          server-username-env-var: CENTRAL_TOKEN_USERNAME
+          server-password-env-var: CENTRAL_TOKEN_PASSWORD
+          settings-path: ${{ runner.temp }}/helm-central-settings
+          overwrite-settings: true
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase-env-var: MAVEN_GPG_PASSPHRASE
+      - name: Stage signed helm-sdk-java-all POM in Central (manual publication only)
+        shell: bash
+        env:
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$CENTRAL_TOKEN_USERNAME"
+          test -n "$CENTRAL_TOKEN_PASSWORD"
+          test -n "$MAVEN_GPG_PASSPHRASE"
+          test -n "${GNUPGHOME:-}"
+          test -d "$GNUPGHOME"
+          test "$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "sec" { n++ } END { print n+0 }')" -eq 1
+          mvn -B -ntp --settings "$RUNNER_TEMP/helm-central-settings/settings.xml" -f all/pom.xml \
+            -Pcentral-release -Dhelm.sdk.release.ready=true -Dgpg.skip=false \
+            -DautoPublish=false -DwaitUntil=validated deploy
+          printf '## Aggregate POM staging complete\n\n`com.luhuiguo.helm:helm-sdk-java-all:%s` was uploaded for Central validation. This workflow did not publish it.\n\nReview the deployment in [Central Portal](https://central.sonatype.com/publishing/deployments), then manually publish.\n' \
+            "$RELEASE_VERSION" >> "$GITHUB_STEP_SUMMARY"
+      - name: Explain recovery for an uncertain upload
+        if: failure()
+        shell: bash
+        run: |
+          printf 'If an upload was attempted, inspect the Central Portal deployment state before retrying. Do not assume a workflow failure means nothing was uploaded.\n' >> "$GITHUB_STEP_SUMMARY"
